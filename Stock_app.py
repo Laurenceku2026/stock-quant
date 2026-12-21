@@ -1019,11 +1019,21 @@ def probe_data_status() -> dict:
     result = {"tushare": False, "realtime": False, "gm": False, "detail": ""}
 
     # 1) Tushare 数据接口：用一次轻量日线请求确认能真正取到数据
+    # 修复：原先用 get_beijing_trade_date(1)（自然日"昨天"），周末/节假日必然非交易日，
+    # 导致接口返回空而误报 ❌。改为从今天起往前找最近交易日（最多回溯5天）。
     if TUSHARE_AVAILABLE and TUSHARE_PRO is not None:
         try:
-            probe = TUSHARE_PRO.daily(ts_code="600519.SH", trade_date=get_beijing_trade_date(1),
-                                      fields="ts_code,trade_date,close")
-            result["tushare"] = probe is not None and not probe.empty
+            d = get_beijing_trade_date()
+            for _ in range(5):
+                d = get_previous_trade_date(d)
+                probe = TUSHARE_PRO.daily(ts_code="600519.SH", trade_date=d,
+                                          fields="ts_code,trade_date,close")
+                if probe is not None and not probe.empty:
+                    result["tushare"] = True
+                    result["detail"] = f"数据截至 {d}"
+                    break
+            else:
+                result["tushare"] = False
         except Exception:
             result["tushare"] = False
         # 2) 实时行情接口 rt_k（盘中快照）
@@ -1195,77 +1205,57 @@ def get_system_hot_sectors_from_tushare(limit: int = 10) -> List[Dict]:
         return []
     
     try:
-        # 获取上一个交易日日期
-        today = get_beijing_trade_date()
-        trade_date = get_previous_trade_date(today)
-        
-        # 1. 获取 dc_index 数据（涨跌幅、领涨股等）
-        df_hot = TUSHARE_PRO.dc_index(trade_date=trade_date, idx_type='概念板块')
+        # 修复：原先用 concept() 接口做名称过滤，但该接口在无权限账户上返回
+        # 40101「请指定正确的接口名」，导致整批返回空。改为复用真热点引擎的
+        # 伪概念黑名单过滤（_is_pseudo_concept），不依赖额外接口权限。
+        # 同时从最近交易日往前找最近有数据的日期，避免当天未入库返回空。
+        dates = _get_recent_trade_dates(30)
+        df_hot = None
+        trade_date = None
+        for dt in reversed(dates):
+            try:
+                candidate = TUSHARE_PRO.dc_index(trade_date=dt, idx_type='概念板块')
+            except Exception:
+                candidate = None
+            if candidate is not None and not candidate.empty:
+                df_hot = candidate
+                trade_date = dt
+                break
         if df_hot is None or df_hot.empty:
-            print(f"获取板块行情失败，日期: {trade_date}")
+            # 交易日列表抓取失败时，退回按自然日往前试
+            d = get_beijing_trade_date()
+            for _ in range(5):
+                d = get_previous_trade_date(d)
+                candidate = TUSHARE_PRO.dc_index(trade_date=d, idx_type='概念板块')
+                if candidate is not None and not candidate.empty:
+                    df_hot = candidate
+                    trade_date = d
+                    break
+        if df_hot is None or df_hot.empty:
             return []
         
-        # 2. 获取 concept 标准板块名称列表（用于过滤）
-        concept_df = TUSHARE_PRO.concept()
-        if concept_df is None or concept_df.empty:
-            print("获取概念板块列表失败")
-            return []
-        
-        concept_names = set(concept_df['name'].tolist())
-        print(f"📊 concept 标准板块数量: {len(concept_names)}")
-        
-        # 3. 创建名称映射（处理可能的名称差异）
-        # 例如：dc_index 中的名称可能需要映射到 concept 中的名称
-        name_mapping = {}
-        for concept_name in concept_names:
-            # 如果 concept 名称包含在 dc_index 名称中，或反之，建立映射
-            for _, row in df_hot.iterrows():
-                hot_name = row.get('name', '')
-                if hot_name == concept_name:
-                    name_mapping[hot_name] = concept_name
-                elif concept_name in hot_name or hot_name in concept_name:
-                    # 模糊匹配，优先使用 concept 中的名称
-                    if hot_name not in name_mapping:
-                        name_mapping[hot_name] = concept_name
-        
-        # 4. 处理热度数据，只保留在 concept 中存在的板块
         hot_sectors = []
         for _, row in df_hot.iterrows():
-            hot_name = row.get('name', '')
-            
-            # 获取标准名称
-            standard_name = name_mapping.get(hot_name, hot_name)
-            
-            # 检查是否在 concept 中存在
-            if standard_name not in concept_names:
-                print(f"⚠️ 跳过板块（不在 concept 中）: {hot_name} -> {standard_name}")
+            hot_name = str(row.get('name', ''))
+            # 剔除伪概念（昨日涨停/权重股/最近多板等技术标签），保证是真实行业题材
+            if _is_pseudo_concept(hot_name):
                 continue
-            
-            sector_code = row.get('code', '')
             pct_chg = row.get('pct_change', 0)
             leading_code = row.get('leading_code', '')
-            
-            # 计算热度分：涨10%得100分，跌10%得0分，中性50分
             hot_score = min(100, max(0, 50 + pct_chg * 5))
-            
-            # 获取领涨股名称
             leading_name = ""
             if leading_code:
                 leading_name = get_stock_name_from_tushare(leading_code)
-            
             hot_sectors.append({
-                "name": standard_name,  # 使用标准名称
-                "code": sector_code,
+                "name": hot_name,
+                "code": row.get('ts_code', row.get('code', '')),
                 "pct_chg": round(pct_chg, 2),
                 "hot_score": round(hot_score, 2),
                 "leading_stock": leading_code,
                 "leading_name": leading_name
             })
         
-        # 按涨跌幅排序
         hot_sectors.sort(key=lambda x: x.get('pct_chg', 0), reverse=True)
-        
-        print(f"✅ 过滤后保留 {len(hot_sectors)} 个有效板块（共 {len(df_hot)} 个原始板块）")
         return hot_sectors[:limit]
         
     except Exception as e:
@@ -1333,16 +1323,6 @@ def get_true_hot_sectors(limit: int = 10) -> List[Dict]:
     if len(dates) < 6:
         return empty
 
-    def pick(offset):
-        idx = len(dates) - 1 - offset
-        return dates[max(0, idx)]
-
-    t_day = dates[-1]
-    w_day = pick(PERIOD_OFFSETS["short"])
-    m_day = pick(PERIOD_OFFSETS["mid"])
-    h_day = pick(PERIOD_OFFSETS["long"])
-    sample_dates = [t_day, w_day, m_day, h_day]
-
     def fetch_snapshot(dt):
         try:
             df = TUSHARE_PRO.dc_index(trade_date=dt, idx_type='概念板块',
@@ -1353,10 +1333,31 @@ def get_true_hot_sectors(limit: int = 10) -> List[Dict]:
         except Exception:
             return {}
 
-    snaps = [fetch_snapshot(dt) for dt in sample_dates]
-    cur = snaps[0]
-    if not cur:
+    # 修复：当天（尤其盘中/盘后未入库时）dc_index 常查不到数据，
+    # 原先固定取 dates[-1]=今天导致整批返回空。改为从最近交易日往前找
+    # 最近一个真正有数据的交易日作为基准 T，再据此回溯各周期采样点。
+    t_idx = None
+    cur = {}
+    for i in range(len(dates) - 1, max(-1, len(dates) - 8), -1):
+        snap = fetch_snapshot(dates[i])
+        if snap:
+            t_idx = i
+            cur = snap
+            break
+    if t_idx is None or not cur:
         return empty
+    t_day = dates[t_idx]
+
+    def pick(offset):
+        idx = t_idx - offset
+        return dates[max(0, idx)]
+
+    w_day = pick(PERIOD_OFFSETS["short"])
+    m_day = pick(PERIOD_OFFSETS["mid"])
+    h_day = pick(PERIOD_OFFSETS["long"])
+    sample_dates = [t_day, w_day, m_day, h_day]
+
+    snaps = [cur] + [fetch_snapshot(dt) for dt in sample_dates[1:]]
 
     def fnum(v):
         try:
@@ -5166,7 +5167,8 @@ def render_market_brief():
 
         # ==================== Tab1: 市场热度TOP10 ====================
         with tab_hot:
-            st.caption("基于昨日市场数据计算的板块热度排名（每日可手动刷新）")
+            st.caption("基于最近交易日市场数据的板块热度排名（每日可手动刷新）")
+            st.caption("说明：此列表 = 系统热度榜 + 你「我的热点板块」中关注的板块合并，因此条目可能多于10个；下方已按热度分排序并只展示前10名。")
             
             # 刷新按钮
             col1, col2, col3 = st.columns([2, 1, 2])
@@ -5190,8 +5192,13 @@ def render_market_brief():
                 st.session_state.get("access_token")
             )
             
-            # 筛选出 system 来源的板块
+            # 筛选出 system 来源的板块，按热度分降序，严格只取前10名
             system_hot_sectors = [s for s in user_hot_sectors if s.get('source') == 'system'] if user_hot_sectors else []
+            system_hot_sectors = sorted(
+                system_hot_sectors,
+                key=lambda s: s.get('hot_score', 0) or 0,
+                reverse=True
+            )[:10]
             
             # 获取当前用户的预设板块名称列表（用于判断是否已添加）
             preset_sectors = get_user_preset_sectors_from_db(
@@ -6431,7 +6438,9 @@ def render_live_signals():
             ts_code = stock.get("stock_code")
             if ts_code:
                 df = get_stock_daily(ts_code, days=1)
-                if not df.empty:
+                # 防御：旧版本 get_stock_daily 异常时可能返回 None，
+                # 直接 df.empty 会抛 AttributeError 导致整个页面崩溃。
+                if df is not None and not df.empty and 'close' in df.columns:
                     stock["current_price"] = df['close'].iloc[-1]
         
         # 显示实操池表格
