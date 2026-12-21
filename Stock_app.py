@@ -5538,7 +5538,7 @@ def render_market_brief():
                 if success:
                     st.rerun()
 
-        def _leader_card(sector, name, pct, code="", tag=""):
+        def _leader_card(sector, name, pct, code="", tag="", key_suffix=""):
             with st.container(border=True):
                 st.markdown(f"**{sector}** {tag}")
                 st.markdown(f"### {name}")
@@ -5550,7 +5550,9 @@ def render_market_brief():
                     st.caption(f"🔴 {pct:.2f}%")
                 else:
                     st.caption("⚪ 0.00%")
-                if code and st.button("➕关注", key=f"lead_add_{sector}_{name}"):
+                # key 必须全局唯一：三个 Tab 可能出现相同板块+龙头，需带 Tab 与序号前缀
+                _btn_key = f"lead_add_{key_suffix or 'x'}_{sector}_{name}"
+                if code and st.button("➕关注", key=_btn_key):
                     ok, msg = add_to_recommended_pool(
                         st.session_state.user_id, code, name, source="龙头关注",
                         access_token=st.session_state.get("access_token"))
@@ -5567,7 +5569,7 @@ def render_market_brief():
                 for i, item in enumerate(leader_stocks):
                     with cols[i % 2]:
                         _leader_card(item.get('sector_name', ''), item.get('leader_name', '--'),
-                                     item.get('leader_pct', 0), tag="(我的)")
+                                     item.get('leader_pct', 0), tag="(我的)", key_suffix=f"mine_{i}")
                 last_update = leader_stocks[0].get('calculated_at', '')
                 if last_update:
                     st.caption(f"📅 更新: {last_update[:16]}")
@@ -5583,7 +5585,8 @@ def render_market_brief():
                 for i, s in enumerate(now_hot):
                     with cols[i % 2]:
                         _leader_card(s.get('name', ''), s.get('leading_name') or '--',
-                                     s.get('pct_chg'), s.get('leading_stock', ''), tag="(当日)")
+                                     s.get('pct_chg'), s.get('leading_stock', ''), tag="(当日)",
+                                     key_suffix=f"now_{i}")
             else:
                 st.info("当日热门龙头暂不可用（需 Tushare 接口权限）")
 
@@ -5598,7 +5601,7 @@ def render_market_brief():
                     with cols[i % 2]:
                         _leader_card(s.get('name', ''), s.get('leading_name') or '--',
                                      s.get('pct_chg'), s.get('leading_code', ''),
-                                     tag=f"(共振{s.get('resonance',0)}/4)")
+                                     tag=f"(共振{s.get('resonance',0)}/4)", key_suffix=f"true_{i}")
             else:
                 st.info("真热点数据暂不可用")
 
