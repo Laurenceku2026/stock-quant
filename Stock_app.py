@@ -518,25 +518,89 @@ def get_last_update_time(module_name: str) -> str:
 
 
 # ==================== Tushare 初始化 ====================
+class TushareHttpClient:
+    """
+    纯 HTTP 直连 Tushare REST API 的轻量客户端（不依赖 tushare SDK）。
+    云端 SDK 有时 import 失败或初始化异常，导致 TUSHARE_AVAILABLE 一直为 False，
+    但 REST API 本身可用。此类提供与 pro_api 对象相同的调用接口
+    （daily/dc_index/trade_cal/rt_k 等），作为 SDK 失败时的可靠降级。
+    """
+    API_URL = "http://api.tushare.pro"
+
+    def __init__(self, token: str):
+        self.token = token
+
+    def _call(self, api_name: str, kwargs: dict) -> pd.DataFrame:
+        params = dict(kwargs or {})
+        fields = params.pop("fields", "")
+        payload = {
+            "api_name": api_name,
+            "token": self.token,
+            "params": params,
+            "fields": fields,
+        }
+        try:
+            resp = requests.post(self.API_URL, json=payload, timeout=30)
+            data = resp.json()
+            if data.get("code") != 0:
+                return pd.DataFrame()
+            d = data.get("data") or {}
+            cols = d.get("fields") or []
+            rows = d.get("items") or []
+            return pd.DataFrame(rows, columns=cols)
+        except Exception:
+            return pd.DataFrame()
+
+    # 与 pro_api 对齐的接口（全文件实际调用到的方法）
+    def daily(self, **kw):           return self._call("daily", kw)
+    def daily_basic(self, **kw):     return self._call("daily_basic", kw)
+    def index_daily(self, **kw):     return self._call("index_daily", kw)
+    def trade_cal(self, **kw):       return self._call("trade_cal", kw)
+    def dc_index(self, **kw):        return self._call("dc_index", kw)
+    def dc_member(self, **kw):       return self._call("dc_member", kw)
+    def concept(self, **kw):         return self._call("concept", kw)
+    def concept_detail(self, **kw):  return self._call("concept_detail", kw)
+    def concept_member(self, **kw):  return self._call("concept_member", kw)
+    def concept_daily(self, **kw):   return self._call("concept_daily", kw)
+    def stock_basic(self, **kw):     return self._call("stock_basic", kw)
+    def limit_cpt_list(self, **kw):  return self._call("limit_cpt_list", kw)
+    def rt_k(self, **kw):            return self._call("rt_k", kw)
+    def pro_bar(self, **kw):         return self._call("pro_bar", kw)
+
+
 def init_tushare():
-    """初始化Tushare连接"""
+    """初始化Tushare连接：HTTP 直连优先（云端更稳），失败再降级到官方SDK"""
     global TUSHARE_AVAILABLE, TUSHARE_PRO
-    
+
     if not TUSHARE_TOKEN:
         print("❌ Tushare Token未配置")
         return
-    
+
+    # 方案A（优先）：纯 HTTP 直连。实测云端 SDK 常因 import/初始化异常
+    # 导致 TUSHARE_AVAILABLE 一直为 False，而 REST API 本身稳定可用。
+    # 且 HTTP 直连不依赖 SDK 版本，避免云端依赖安装问题。
+    try:
+        TUSHARE_PRO = TushareHttpClient(TUSHARE_TOKEN)
+        probe = TUSHARE_PRO.daily(ts_code="600519.SH", fields="ts_code,trade_date,close")
+        TUSHARE_AVAILABLE = not probe.empty
+        if TUSHARE_AVAILABLE:
+            print("✅ Tushare HTTP 直连初始化成功")
+            return
+        print("⚠️ HTTP 直连探测无数据，尝试官方SDK")
+    except Exception as e:
+        print(f"⚠️ HTTP 直连初始化异常({e})，尝试官方SDK")
+
+    # 方案B（降级）：官方 SDK
     try:
         import tushare as ts
         ts.set_token(TUSHARE_TOKEN)
         TUSHARE_PRO = ts.pro_api()
         TUSHARE_AVAILABLE = True
-        print("✅ Tushare 初始化成功")
+        print("✅ Tushare 官方SDK 初始化成功")
         print(f"   当前积分: {TUSHARE_INTEGRAL}分")
-    except ImportError:
-        print("❌ Tushare 未安装，请运行: pip install tushare")
     except Exception as e:
-        print(f"❌ Tushare 初始化失败: {e}")
+        print(f"❌ Tushare 初始化全部失败: {e}")
+        TUSHARE_AVAILABLE = False
 
 
 # ==================== 股票名称缓存（从Supabase读取） ====================
