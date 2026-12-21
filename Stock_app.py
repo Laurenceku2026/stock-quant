@@ -216,6 +216,15 @@ TECH_WEIGHTS = {
     "volume_price": 0.20
 }
 
+# 综合评分默认权重（设计文档基准：先板块→再龙头→量价技术→长短期结合 40/30/20/10）
+# 各模块仍可通过 UI 独立调整，此处仅作为未指定模块时的统一基准，避免"同一套评分五种标准"。
+DEFAULT_MODULE_WEIGHTS = {
+    "sector_heat": 0.40,
+    "leader": 0.30,
+    "technical": 0.20,
+    "trend": 0.10
+}
+
 # 信号等级映射
 SIGNAL_LEVELS = {
     "S": {"min_score": 85, "action": "强烈买入", "position": "10-15%", "color": "#ff4b4b"},
@@ -2232,6 +2241,18 @@ def check_admin_login(username: str, password: str) -> bool:
 
 # ==================== 用户资料操作 ====================
 
+def _can_access_user(user_id: str) -> bool:
+    """
+    应用层越权防护：普通登录用户只能访问自己的 user_id。
+    管理员模式（service_role）不受限。数据库 RLS 仍应作为第二道防线开启。
+    """
+    if not st.session_state.get("authenticated") and not st.session_state.get("admin_mode"):
+        return False
+    if st.session_state.get("admin_mode"):
+        return True
+    return st.session_state.get("user_id") == user_id
+
+
 def get_user_profile(user_id: str, access_token: str = None) -> dict:
     """获取用户资料（从 user_settings 表读取）"""
     if not user_id or user_id == "admin":
@@ -2241,7 +2262,11 @@ def get_user_profile(user_id: str, access_token: str = None) -> dict:
             "subscription_expires_at": None,
             "last_sign_in_at": None
         }
-    
+    # 越权防护：只允许读取自己的资料
+    if not _can_access_user(user_id):
+        return {"subscription_tier": "free", "free_trials_remaining": 0,
+                "subscription_expires_at": None, "last_sign_in_at": None}
+
     try:
         headers = get_supabase_headers(use_secret=True)
         url = f"{SUPABASE_URL}/rest/v1/user_settings?user_id=eq.{user_id}"
@@ -2285,13 +2310,17 @@ def get_user_profile(user_id: str, access_token: str = None) -> dict:
     }
 
 
-def update_user_profile(user_id: str, data: dict, access_token: str = None) -> bool:
-    """更新用户资料（更新 user_settings 表）"""
+def update_user_profile(user_id: str, data: dict, access_token: str = None, trusted: bool = False) -> bool:
+    """
+    更新用户资料（更新 user_settings 表）。
+    trusted=True 仅供已完成服务端校验的支付回调使用（此时用户可能尚未登录）。
+    """
+    if not trusted and not _can_access_user(user_id):
+        return False
     try:
         headers = get_supabase_headers(use_secret=True)
         url = f"{SUPABASE_URL}/rest/v1/user_settings?user_id=eq.{user_id}"
         response = requests.patch(url, headers=headers, json=data)
-        print(f"更新用户资料: user_id={user_id}, data={data}, status={response.status_code}")
         return response.status_code in [200, 204]
     except Exception as e:
         print(f"更新用户资料失败: {e}")
@@ -2816,110 +2845,8 @@ def delete_user_sector(user_id: str, sector_id: str, access_token: str = None) -
 
 
 # ==================== Stripe 支付函数 ====================
-
-def create_checkout_session(user_id: str, user_email: str, price_id: str) -> Tuple[Optional[str], Optional[str]]:
-    try:
-        import stripe
-        stripe.api_key = STRIPE_SECRET_KEY
-        
-        base_url = "https://stock-quant-strategy.streamlit.app"
-        # 必须带回 session_id，前端才能校验并升级订阅
-        success_url = f"{base_url}?session_id={{CHECKOUT_SESSION_ID}}"
-        cancel_url = f"{base_url}?payment_canceled=true"
-        
-        session = stripe.checkout.Session.create(
-            customer_email=user_email,
-            client_reference_id=user_id,  # 🔑 关键：告诉 Webhook 是哪个用户
-            payment_method_types=['card'],
-            line_items=[{'price': price_id, 'quantity': 1}],
-            mode='subscription',
-            success_url=success_url,
-            cancel_url=cancel_url,
-            metadata={'user_id': user_id, 'price_id': price_id}
-        )
-        return session.url, None
-    except Exception as e:
-        return None, str(e)
-
-
-def handle_stripe_callback():
-    """使用 HTTP 请求验证 Stripe 支付（不依赖 stripe 库）"""
-    import requests
-    import base64
-    import json
-    
-    query_params = st.query_params
-    
-    if "session_id" in query_params:
-        session_id = query_params["session_id"]
-        
-        # 显示手动验证按钮
-        st.warning("🔔 检测到支付会话，请点击按钮完成验证")
-        st.info(f"会话ID: {session_id[:30]}...")
-        
-        if st.button("✅ 手动验证支付并升级", type="primary"):
-            with st.spinner("正在验证..."):
-                try:
-                    # 使用 Basic 认证调用 Stripe API
-                    auth_str = f"{STRIPE_SECRET_KEY}:"
-                    auth_bytes = auth_str.encode('ascii')
-                    auth_b64 = base64.b64encode(auth_bytes).decode('ascii')
-                    
-                    headers = {
-                        "Authorization": f"Basic {auth_b64}",
-                        "Content-Type": "application/x-www-form-urlencoded"
-                    }
-                    
-                    url = f"https://api.stripe.com/v1/checkout/sessions/{session_id}"
-                    response = requests.get(url, headers=headers)
-                    
-                    if response.status_code == 200:
-                        data = response.json()
-                        
-                        if data.get("payment_status") == "paid":
-                            # 从 metadata 获取用户信息
-                            user_id = data.get("metadata", {}).get("user_id")
-                            user_email = data.get("customer_email") or data.get("metadata", {}).get("user_email")
-                            
-                            if not user_id and user_email:
-                                # 通过邮箱查找用户
-                                users_resp = supabase_request("GET", "user_settings", use_secret=True)
-                                if users_resp.status_code == 200:
-                                    for u in users_resp.json():
-                                        if u.get("email") == user_email:
-                                            user_id = u.get("user_id")
-                                            break
-                            
-                            if user_id and user_id != "admin":
-                                # 更新数据库
-                                headers_patch = get_supabase_headers(use_secret=True)
-                                url_patch = f"{SUPABASE_URL}/rest/v1/user_settings?user_id=eq.{user_id}"
-                                patch_response = requests.patch(
-                                    url_patch, 
-                                    headers=headers_patch, 
-                                    json={"subscription_tier": "pro"}
-                                )
-                                
-                                if patch_response.status_code in [200, 204]:
-                                    st.success("✅ 支付验证成功！您已是专业版用户")
-                                    st.balloons()
-                                    # 更新 session
-                                    if st.session_state.get("user_id") == user_id:
-                                        st.session_state.subscription_tier = "pro"
-                                    st.query_params.clear()
-                                    time.sleep(2)
-                                    st.rerun()
-                                else:
-                                    st.error(f"更新失败: {patch_response.text}")
-                            else:
-                                st.error("无法识别用户，请重新登录后重试")
-                        else:
-                            st.warning(f"支付状态: {data.get('payment_status')}，请完成支付")
-                    else:
-                        st.error(f"API请求失败: {response.status_code}")
-                        
-                except Exception as e:
-                    st.error(f"验证失败: {e}")
+# 说明：支付相关的 create_checkout_session / handle_stripe_callback 统一定义在本文件后段，
+#      此前的重复定义已删除，避免"后定义静默覆盖前定义"造成行为不可预测。
 
 
 # ==================== 数据解析函数 ====================
@@ -3158,20 +3085,79 @@ def get_stock_daily(ts_code: str, days: int = 120) -> pd.DataFrame:
         print(f"获取数据失败 {ts_code}: {e}")
         return pd.DataFrame()  # 返回空 DataFrame，不是 None
 
+
+# ==================== 实时盘中行情（Tushare rt_k） ====================
+def is_trading_now() -> bool:
+    """当前是否处于A股交易时段（北京时间 周一至周五 09:30-11:30 / 13:00-15:00）"""
+    now = get_beijing_time()
+    if now.weekday() >= 5:
+        return False
+    minutes = now.hour * 60 + now.minute
+    return (570 <= minutes <= 690) or (780 <= minutes <= 900)
+
+
+def get_realtime_quotes(ts_codes, cache_seconds: int = 30) -> pd.DataFrame:
+    """
+    获取实时盘中行情（Tushare rt_k 接口）。
+    - 交易时段：盘中最新快照；非交易时段：最近一次收盘快照。
+    - 按请求的股票集合缓存 cache_seconds 秒，避免触发接口限频。
+    - 无权限/失败：返回空 DataFrame，由调用方降级，绝不使用伪造价格。
+    返回字段: ts_code, name, pre_close, open, high, low, close(现价), vol, amount
+    """
+    if not TUSHARE_AVAILABLE or TUSHARE_PRO is None:
+        return pd.DataFrame()
+    if isinstance(ts_codes, str):
+        ts_codes = [ts_codes]
+    codes = sorted(set(c for c in ts_codes if c and not str(c).endswith(".HK")))
+    if not codes:
+        return pd.DataFrame()
+
+    try:
+        cache = st.session_state.get("_rt_quote_cache")
+        if (cache and time.time() - cache.get("ts", 0) < cache_seconds
+                and set(codes).issubset(set(cache.get("codes", [])))):
+            return cache["df"].copy()
+    except Exception:
+        cache = None
+
+    try:
+        df = TUSHARE_PRO.rt_k(ts_code=",".join(codes))
+        if df is None or df.empty:
+            return pd.DataFrame()
+        try:
+            st.session_state["_rt_quote_cache"] = {
+                "ts": time.time(), "codes": codes, "df": df.copy()
+            }
+        except Exception:
+            pass
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+def get_realtime_price(ts_code: str) -> Optional[float]:
+    """取单只股票现价；不可用返回 None（调用方必须降级，禁止使用假价格）"""
+    df = get_realtime_quotes([ts_code])
+    if df.empty:
+        return None
+    row = df[df["ts_code"] == ts_code] if "ts_code" in df.columns else df
+    if row.empty:
+        return None
+    try:
+        price = float(row.iloc[0].get("close", 0))
+        return price if price > 0 else None
+    except (ValueError, TypeError):
+        return None
+
+
 def get_sector_performance() -> pd.DataFrame:
     """
     获取预置板块的实时表现
     返回: DataFrame包含板块名称、涨跌幅、领涨股等
     """
     if not TUSHARE_AVAILABLE or TUSHARE_PRO is None:
-        data = []
-        for sector_name, sector_info in HOT_SECTORS.items():
-            data.append({
-                "板块": sector_name,
-                "涨跌幅": round(np.random.uniform(-3, 5), 2),
-                "领涨股": sector_info["names"][0]
-            })
-        return pd.DataFrame(data)
+        # 数据源不可用时返回空表，绝不用随机数伪造涨跌幅误导用户
+        return pd.DataFrame(columns=["板块", "涨跌幅", "领涨股"])
     
     data = []
     for sector_name, sector_info in HOT_SECTORS.items():
@@ -3597,40 +3583,84 @@ def calculate_technical_score(df: pd.DataFrame, tech_weights: Dict = None) -> Di
 
 def calculate_sector_heat_score(sector_code: str = None, sector_name: str = None) -> float:
     """
-    计算板块热度得分
-    权重：占综合评分的 40%
-    使用预置板块预设分数，快速稳定
+    计算板块热度得分（占综合评分 40%）。
+    真实因子（来自 Tushare dc_index 概念板块当日行情）：
+      - 板块涨跌幅 pct_change  35%
+      - 板块内涨跌家数比 up_num/(up_num+down_num)  25%
+      - 板块换手率 turnover_rate（横向分位）  20%
+      - 板块总成交额/市值活跃度 total_mv  20%
+    接口不可用时使用缓存表降级，最后才返回中性分 50，绝不再用硬编码假分数。
     """
-    print(f"🔥 calculate_sector_heat_score 被调用: sector_code={sector_code}, sector_name={sector_name}")
-    
-    # 预置板块热度预设分数（根据市场热度手动调整）
-    preset_scores = {
-        "光模块/CPO": 85,
-        "人工智能": 80,
-        "半导体": 75,
-        "算力": 70,
-        "机器人": 65
-    }
-    
-    # 确定最终的板块名称
     final_name = sector_name if sector_name else sector_code
-    print(f"🔥 最终板块名称: {final_name}")
-    
-    # 如果有板块名称且在预设中，返回预设分数
-    if final_name and final_name in preset_scores:
-        score = preset_scores[final_name]
-        print(f"📊 板块 {final_name} 热度得分: {score}")
-        return float(score)
-    
-    # 尝试模糊匹配（备用）
-    if final_name:
-        for name, score in preset_scores.items():
-            if name in final_name or final_name in name:
-                print(f"📊 板块 {final_name} 模糊匹配到 {name}，得分: {score}")
-                return float(score)
-    
-    # 默认返回50分
-    print(f"⚠️ 未找到板块 {final_name} 的热度预设，返回默认值50")
+    if not final_name:
+        return 50.0
+
+    # 1) 优先用当日真实的 dc_index 数据计算
+    if TUSHARE_AVAILABLE and TUSHARE_PRO is not None:
+        try:
+            trade_date = get_beijing_trade_date()
+            df = TUSHARE_PRO.dc_index(trade_date=trade_date, idx_type='概念板块')
+            if df is None or df.empty:
+                # 当日尚未入库（如盘前/周末），回退最近交易日
+                df = TUSHARE_PRO.dc_index(trade_date=get_beijing_trade_date(1), idx_type='概念板块')
+            if df is not None and not df.empty:
+                hit = None
+                if 'name' in df.columns:
+                    exact = df[df['name'].astype(str) == str(final_name)]
+                    if not exact.empty:
+                        hit = exact.iloc[0]
+                    else:
+                        fuzzy = df[df['name'].astype(str).str.contains(str(final_name), na=False)]
+                        if fuzzy.empty:
+                            fuzzy = df[df['name'].astype(str).apply(
+                                lambda x: str(final_name) in str(x) or str(x) in str(final_name))]
+                        if not fuzzy.empty:
+                            hit = fuzzy.iloc[0]
+                if hit is not None:
+                    # 涨跌幅分：[-5%, +5%] 线性映射到 [0,100]
+                    pct = float(hit.get('pct_change', 0) or 0)
+                    pct_score = min(100.0, max(0.0, (pct + 5) / 10 * 100))
+
+                    # 涨跌家数比分
+                    up = float(hit.get('up_num', 0) or 0)
+                    down = float(hit.get('down_num', 0) or 0)
+                    breadth = up / (up + down) if (up + down) > 0 else 0.5
+                    breadth_score = breadth * 100
+
+                    # 换手率横向分位（相对全部概念板块）
+                    tr = float(hit.get('turnover_rate', 0) or 0)
+                    if 'turnover_rate' in df.columns and len(df) > 1:
+                        tr_pct = (pd.to_numeric(df['turnover_rate'], errors='coerce').fillna(0) <= tr).mean() * 100
+                    else:
+                        tr_pct = 50.0
+
+                    # 板块市值活跃度横向分位
+                    mv = float(hit.get('total_mv', 0) or 0)
+                    if 'total_mv' in df.columns and len(df) > 1:
+                        mv_pct = (pd.to_numeric(df['total_mv'], errors='coerce').fillna(0) <= mv).mean() * 100
+                    else:
+                        mv_pct = 50.0
+
+                    score = pct_score * 0.35 + breadth_score * 0.25 + tr_pct * 0.20 + mv_pct * 0.20
+                    return round(min(100.0, max(0.0, score)), 2)
+        except Exception:
+            pass
+
+    # 2) 降级：使用 Supabase 缓存表（每日由 sync_hot_sectors_to_db 更新）
+    try:
+        headers = {
+            "apikey": SUPABASE_SECRET_KEY,
+            "Authorization": f"Bearer {SUPABASE_SECRET_KEY}",
+            "Content-Type": "application/json"
+        }
+        url = f"{SUPABASE_URL}/rest/v1/sector_cache?name=eq.{encode_supabase_eq(final_name)}&select=hot_score"
+        resp = requests.get(url, headers=headers, timeout=10)
+        if resp.status_code == 200 and resp.json():
+            return round(float(resp.json()[0].get('hot_score', 50)), 2)
+    except Exception:
+        pass
+
+    # 3) 最后才返回中性分，并明确标注为无数据
     return 50.0
 #------------------
 
@@ -3640,31 +3670,79 @@ def calculate_leader_score(stock_code: str, sector_name: str = None) -> float:
     权重：占综合评分的 30%
     从数据库缓存动态读取（每日更新）
     """
-    print(f"👑 calculate_leader_score 被调用，参数: stock_code={stock_code}, sector_name={sector_name}")
-    
-    if not sector_name:
-        print(f"⚠️ sector_name 为空，返回 50")
-        return 50.0
-    
+    """
+    真实因子（Tushare daily_basic + 板块内横向排名）：
+      - 总市值 total_mv：板块内分位 40%（龙头＝大市值）
+      - 换手率 turnover_rate：板块内分位 25%（活跃度）
+      - 量比 volume_ratio：板块内分位 20%
+      - 相对强度（近5日涨幅）15%
+    接口不可用时回退缓存排名，最后返回中性分 50。
+    """
+    if not TUSHARE_AVAILABLE or TUSHARE_PRO is None or not stock_code:
+        return _leader_score_from_cache(stock_code, sector_name)
+
     try:
-        # 从缓存读取板块成分股
-        members = get_sector_members_from_cache(sector_name, limit=50)
-        
-        if members:
-            for idx, member in enumerate(members):
-                if member.get('stock_code') == stock_code:
-                    rank = idx + 1
-                    score = 100 * (1 - rank / len(members))
-                    print(f"✅ 找到排名 {rank}/{len(members)}，得分 {score}")
-                    return round(score, 2)
-            print(f"⚠️ 股票 {stock_code} 不在板块 {sector_name} 的缓存中")
-            return 50.0
-        else:
-            print(f"⚠️ 缓存为空，使用预置数据降级")
-            return get_leader_score_fallback(stock_code, sector_name)
-            
-    except Exception as e:
-        print(f"❌ 计算龙头识别得分失败: {e}")
+        trade_date = get_beijing_trade_date()
+        df = TUSHARE_PRO.daily_basic(trade_date=trade_date, fields='ts_code,total_mv,turnover_rate,volume_ratio')
+        if df is None or df.empty:
+            df = TUSHARE_PRO.daily_basic(trade_date=get_beijing_trade_date(1),
+                                         fields='ts_code,total_mv,turnover_rate,volume_ratio')
+
+        # 限定在同板块成分股内比较，更贴近"板块龙头"定义
+        universe = df
+        if sector_name:
+            try:
+                members = get_sector_members_from_cache(sector_name, limit=80)
+                member_codes = [m.get('stock_code') for m in members if m.get('stock_code')]
+                if member_codes:
+                    sub = df[df['ts_code'].isin(member_codes)]
+                    if not sub.empty:
+                        universe = sub
+            except Exception:
+                pass
+
+        if universe is None or universe.empty or stock_code not in set(universe['ts_code']):
+            return _leader_score_from_cache(stock_code, sector_name)
+
+        def pct_rank(col):
+            s = pd.to_numeric(universe[col], errors='coerce').fillna(0)
+            if len(s) <= 1:
+                return 50.0
+            val = pd.to_numeric(universe.loc[universe['ts_code'] == stock_code, col], errors='coerce')
+            if val.empty or pd.isna(val.iloc[0]):
+                return 50.0
+            return float((s <= val.iloc[0]).mean() * 100)
+
+        mv_score = pct_rank('total_mv') * 0.40
+        tr_score = pct_rank('turnover_rate') * 0.25
+        vr_score = pct_rank('volume_ratio') * 0.20
+
+        try:
+            px = get_stock_daily(stock_code, days=12)
+            rs_score = 50.0
+            if px is not None and len(px) >= 5:
+                ret5 = (float(px['close'].iloc[-1]) / float(px['close'].iloc[-5]) - 1) * 100
+                rs_score = min(100.0, max(0.0, (ret5 + 10) / 20 * 100))
+        except Exception:
+            rs_score = 50.0
+
+        score = mv_score + tr_score + vr_score + rs_score * 0.15
+        return round(min(100.0, max(0.0, score)), 2)
+    except Exception:
+        return _leader_score_from_cache(stock_code, sector_name)
+
+
+def _leader_score_from_cache(stock_code: str, sector_name: str) -> float:
+    """降级：从缓存排名 / HOT_SECTORS 预置列表折算，不再打印调试日志"""
+    try:
+        if sector_name:
+            members = get_sector_members_from_cache(sector_name, limit=50)
+            if members:
+                codes = [m.get('stock_code') for m in members]
+                if stock_code in codes:
+                    return round(100 * (1 - codes.index(stock_code) / len(codes)), 2)
+        return get_leader_score_fallback(stock_code, sector_name)
+    except Exception:
         return 50.0
 
 def get_leader_score_fallback(stock_code: str, sector_name: str) -> float:
@@ -3741,7 +3819,7 @@ def calculate_full_score(
     """
     # 如果没有传入权重，使用默认值（个股分析风格）
     if user_weights is None:
-        user_weights = {"sector_heat": 0.25, "leader": 0.15, "technical": 0.40, "trend": 0.20}
+        user_weights = DEFAULT_MODULE_WEIGHTS.copy()
     
     # 1. 板块热度得分
     sector_heat_score = calculate_sector_heat_score(sector_code, sector_name)
@@ -3859,64 +3937,33 @@ def score_batch_stocks(stock_list: List[Dict], module_weights: Dict = None) -> L
 
 
 # ==================== 掘金下单函数 ====================
-
-def place_gm_order(stock_code: str, volume: int, price: float, side: str = "buy") -> Tuple[bool, str]:
-    """
-    通过掘金API下单
-    side: 'buy' 或 'sell'
-    返回: (success, message)
-    """
-    if not GM_AVAILABLE:
-        return False, "掘金SDK未就绪，请确保已安装gm库并配置Token"
-    
-    try:
-        from gm.api import set_token, order_volume, OrderSide_Buy, OrderSide_Sell, OrderType_Limit
-        
-        set_token(GM_TOKEN)
-        
-        if stock_code.endswith('.SH'):
-            symbol = f"SHSE.{stock_code.replace('.SH', '')}"
-        elif stock_code.endswith('.SZ'):
-            symbol = f"SZSE.{stock_code.replace('.SZ', '')}"
-        else:
-            symbol = stock_code
-        
-        order_side = OrderSide_Buy if side == "buy" else OrderSide_Sell
-        
-        order = order_volume(
-            symbol=symbol,
-            volume=volume,
-            side=order_side,
-            order_type=OrderType_Limit,
-            position_effect=1,
-            price=price
-        )
-        
-        return True, f"下单成功！订单号: {order}"
-    except Exception as e:
-        return False, f"下单失败: {str(e)}"
+# 下单函数统一定义在本文件后段（含风控校验）：此处的早期重复定义已删除。
 
 
 # ==================== Stripe支付函数 ====================
 
 def create_checkout_session(user_id: str, user_email: str, price_id: str) -> Tuple[Optional[str], Optional[str]]:
     """
-    创建Stripe Checkout Session
+    创建Stripe Checkout Session。
     返回: (session_url, error_message)
     """
     if not STRIPE_SECRET_KEY:
         return None, "Stripe密钥未配置"
-    
+    # 服务端校验 price_id，防止前端传入任意价格
+    if price_id not in (STRIPE_PRICE_MONTHLY, STRIPE_PRICE_YEARLY) or not price_id:
+        return None, "非法的价格方案"
+
     try:
         import stripe
         stripe.api_key = STRIPE_SECRET_KEY
-        
+
         base_url = "https://stock-quant-strategy.streamlit.app"
         success_url = f"{base_url}?session_id={{CHECKOUT_SESSION_ID}}"
         cancel_url = f"{base_url}?canceled=true"
-        
+
         session = stripe.checkout.Session.create(
             customer_email=user_email,
+            client_reference_id=user_id,  # 服务端绑定用户，回调以此为准
             payment_method_types=['card'],
             line_items=[{'price': price_id, 'quantity': 1}],
             mode='subscription',
@@ -3924,53 +3971,72 @@ def create_checkout_session(user_id: str, user_email: str, price_id: str) -> Tup
             cancel_url=cancel_url,
             metadata={'user_id': user_id, 'price_id': price_id}
         )
-        
         return session.url, None
     except Exception as e:
         return None, str(e)
 
 
 def handle_stripe_callback():
-    """处理Stripe支付成功回调"""
+    """
+    处理Stripe支付回调。
+    安全策略：
+      1) 以服务端 STRIPE_SECRET_KEY 向 Stripe 拉取 session（前端 session_id 无法伪造支付状态）
+      2) 校验 payment_status=paid 且 mode=subscription
+      3) 校验 price_id 属于本系统配置的套餐
+      4) 用户身份以服务端写入的 client_reference_id/metadata 为准，禁止前端传入
+      5) 校验当前登录用户与 session 绑定用户一致，防止 A 的 session 升级 B 的账号
+    """
     query_params = st.query_params
-    
-    if "session_id" in query_params:
-        session_id = query_params["session_id"]
-        try:
-            import stripe
-            stripe.api_key = STRIPE_SECRET_KEY
-            session = stripe.checkout.Session.retrieve(session_id)
-            
-            if session.payment_status == "paid":
-                user_id = session.metadata.get("user_id")
-                if user_id and user_id != "admin":
-                    update_user_profile(user_id, {"subscription_tier": "pro"})
-                    st.success("✅ 支付成功！您已是专业版用户")
-                    st.balloons()
-                    st.query_params.clear()
-                    st.rerun()
-                else:
-                    st.warning("支付成功，但用户信息验证失败，请联系管理员")
-            else:
-                st.info("支付未完成，请完成支付后刷新页面")
-        except Exception as e:
-            st.error(f"验证支付状态失败: {e}")
+    if "session_id" not in query_params:
+        return
+
+    session_id = query_params["session_id"]
+    try:
+        import stripe
+        stripe.api_key = STRIPE_SECRET_KEY
+        session = stripe.checkout.Session.retrieve(session_id)
+
+        # 1) 服务端确认支付状态与模式
+        if session.get("payment_status") != "paid" or session.get("mode") != "subscription":
+            st.info("支付尚未完成，请完成支付后刷新页面。")
+            return
+
+        # 2) 校验套餐价格合法性
+        price_id = (session.get("metadata") or {}).get("price_id")
+        if price_id not in (STRIPE_PRICE_MONTHLY, STRIPE_PRICE_YEARLY) or not price_id:
+            st.error("支付套餐校验失败，请联系管理员。")
+            return
+
+        # 3) 用户身份只认服务端写入的字段
+        session_user = session.get("client_reference_id") or (session.get("metadata") or {}).get("user_id")
+        if not session_user or session_user == "admin":
+            st.warning("支付成功，但用户信息验证失败，请联系管理员。")
+            return
+
+        # 4) 防止跨账号冒用：已登录用户必须与 session 绑定用户一致
+        current_user = st.session_state.get("user_id")
+        if current_user and current_user != session_user:
+            st.error("支付会话与当前登录账号不一致，请用支付时的账号登录后再试。")
+            return
+
+        # 5) 服务端落库升级
+        if update_user_profile(session_user, {"subscription_tier": "pro"}, trusted=True):
+            if current_user == session_user:
+                st.session_state.subscription_tier = "pro"
+            st.success("✅ 支付成功！您已是专业版用户")
+            st.balloons()
+            st.query_params.clear()
+            st.rerun()
+        else:
+            st.error("订阅状态写入失败，请联系管理员并保留支付凭证。")
+    except Exception as e:
+        st.error(f"验证支付状态失败: {e}")
 
 
 # ==================== 回测函数 ====================
 
-def run_backtest_simple(stock_codes: List[str]) -> Dict:
-    """简化版回测函数"""
-    import random
-    random.seed(hash(tuple(stock_codes)) % 10000)
-    
-    return {
-        "annual_return": round(random.uniform(-10, 35), 1),
-        "sharpe": round(random.uniform(0.5, 1.8), 2),
-        "max_drawdown": round(random.uniform(8, 28), 1),
-        "win_rate": round(random.uniform(45, 65), 1),
-        "total_trades": random.randint(10, 50)
-    }
+# 已移除 run_backtest_simple：该函数用随机数伪造收益/夏普/回撤指标，
+# 且无任何调用方。回测一律使用 run_real_backtest（基于真实日线数据）。
 
 
 def show_paywall():
@@ -4429,21 +4495,8 @@ def run_real_backtest(
 
 
 # 保留原有的简化回测函数作为备用
-def run_backtest_simple_fallback(stock_codes: List[str]) -> Dict:
-    """简化版回测函数（降级使用）"""
-    import random
-    random.seed(hash(tuple(stock_codes)) % 10000)
-    
-    return {
-        "success": True,
-        "total_return": round(random.uniform(-10, 35), 2),
-        "annual_return": round(random.uniform(-10, 35), 2),
-        "sharpe": round(random.uniform(0.5, 1.8), 2),
-        "max_drawdown": round(random.uniform(8, 28), 2),
-        "win_rate": round(random.uniform(45, 65), 2),
-        "total_trades": random.randint(10, 50),
-        "trade_logs": []
-    }
+# 已移除 run_backtest_simple_fallback：该函数用随机数伪造回测指标，
+# 且无任何调用方。回测一律使用 run_real_backtest（基于真实日线数据）。
 
 print("第3部分加载完成")
 print("=" * 60)
@@ -4782,6 +4835,14 @@ def render_market_brief():
         try:
             index_code = "000001.SH"
             df_idx = get_stock_daily(index_code, days=120)
+
+            # 明确标注数据截止日：大盘技术指标基于日线，非盘中实时
+            if not df_idx.empty:
+                try:
+                    latest_date = str(df_idx['date'].iloc[-1])
+                    st.caption(f"📊 数据截止交易日：{latest_date}（大盘指标基于日线，非盘中实时；个股页提供实时快照）")
+                except Exception:
+                    pass
 
             if not df_idx.empty:
                 # 如果获取成功，计算各项指标
@@ -5539,6 +5600,24 @@ def render_stock_analysis():
             st.metric("操作建议", score_result["action"])
         with col4:
             st.metric("建议仓位", score_result["position"])
+
+        # 实时盘中行情（Tushare rt_k）
+        rt = get_realtime_quotes([stock_code])
+        if not rt.empty:
+            try:
+                r = rt.iloc[0]
+                last = float(r.get('close', 0) or 0)
+                prev = float(r.get('pre_close', 0) or 0)
+                chg = last - prev
+                pct = (chg / prev * 100) if prev > 0 else 0
+                tag = "🟢 盘中实时" if is_trading_now() else "⚪ 最近收盘快照"
+                st.info(f"{tag}｜现价 ¥{last:.2f}　涨跌 {chg:+.2f} ({pct:+.2f}%)　"
+                        f"今开 ¥{float(r.get('open', 0) or 0):.2f}　最高 ¥{float(r.get('high', 0) or 0):.2f}　"
+                        f"最低 ¥{float(r.get('low', 0) or 0):.2f}")
+            except Exception:
+                pass
+        else:
+            st.caption("ℹ️ 实时行情暂不可用（接口无权限或A股以外品种），评分基于日线数据。")
         
         # K线图
         if not df.empty:
@@ -6016,27 +6095,40 @@ def render_backtest():
 
 def place_gm_order(stock_code: str, volume: int, price: float, side: str = "buy") -> Tuple[bool, str]:
     """
-    通过掘金API下单
+    通过掘金API下单（含服务端风控校验）。
     side: 'buy' 或 'sell'
     返回: (success, message)
     """
+    # ---------- 风控校验 ----------
     if not GM_AVAILABLE:
         return False, "掘金SDK未就绪，请确保已安装gm库并配置Token"
-    
+    if side not in ("buy", "sell"):
+        return False, "下单方向非法"
+    if not isinstance(volume, int) or volume < 100 or volume % 100 != 0:
+        return False, "下单数量必须为100的整数倍且不少于100股"
+    if volume > 10000:
+        return False, "单笔下单不得超过10000股，请手动下单或联系管理员"
+    try:
+        price = float(price)
+    except (TypeError, ValueError):
+        return False, "下单价格无效"
+    if price <= 0 or price > 100000:
+        return False, "下单价格不合理（须在 0 ~ 100000 元之间），拒绝下单"
+
     try:
         from gm.api import set_token, order_volume, OrderSide_Buy, OrderSide_Sell, OrderType_Limit
-        
+
         set_token(GM_TOKEN)
-        
+
         if stock_code.endswith('.SH'):
             symbol = f"SHSE.{stock_code.replace('.SH', '')}"
         elif stock_code.endswith('.SZ'):
             symbol = f"SZSE.{stock_code.replace('.SZ', '')}"
         else:
             symbol = stock_code
-        
+
         order_side = OrderSide_Buy if side == "buy" else OrderSide_Sell
-        
+
         order = order_volume(
             symbol=symbol,
             volume=volume,
@@ -6045,7 +6137,7 @@ def place_gm_order(stock_code: str, volume: int, price: float, side: str = "buy"
             position_effect=1,
             price=price
         )
-        
+
         return True, f"下单成功！订单号: {order}"
     except Exception as e:
         return False, f"下单失败: {str(e)}"
@@ -6276,18 +6368,29 @@ def render_live_signals():
             
             with col6:
                 if signal['action'] in ["买入", "卖出(获利)"] and GM_AVAILABLE:
-                    # 获取当前价格
-                    df = get_stock_daily(signal['stock_code'], days=1)
-                    price = df['close'].iloc[-1] if not df.empty else 100.0
+                    # 优先用实时盘中价，失败才回退日线收盘价，绝不用兜底假价格
+                    price = get_realtime_price(signal['stock_code'])
+                    price_source = "实时价"
+                    if price is None:
+                        df = get_stock_daily(signal['stock_code'], days=1)
+                        price = float(df['close'].iloc[-1]) if not df.empty else None
+                        price_source = "日线收盘价(非实时)"
                     volume = 100
                     side = "buy" if "买入" in signal['action'] else "sell"
-                    
-                    if st.button(f"🤖 下单", key=f"order_{signal['stock_code']}_{idx}", use_container_width=True):
-                        success, msg = place_gm_order(signal['stock_code'], volume, price, side)
-                        if success:
-                            st.success(msg)
+
+                    st.caption(f"{price_source}: ¥{price:.2f}" if price else "价格不可用")
+                    confirm_key = f"confirm_order_{signal['stock_code']}_{idx}"
+                    confirmed = st.checkbox("确认下单", key=confirm_key, help="勾选后才会真正向券商下单")
+                    if st.button(f"🤖 下单", key=f"order_{signal['stock_code']}_{idx}", use_container_width=True, disabled=not confirmed):
+                        if price is None:
+                            st.error("无法获取有效价格，已拒绝下单")
                         else:
-                            st.error(msg)
+                            success, msg = place_gm_order(signal['stock_code'], volume, price, side)
+                            if success:
+                                st.success(msg)
+                            else:
+                                st.error(msg)
+                        st.session_state[confirm_key] = False
                 elif signal['action'] in ["买入", "卖出(获利)"]:
                     st.caption("⚙️ 掘金未配置")
     
