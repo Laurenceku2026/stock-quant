@@ -5333,10 +5333,10 @@ def render_finance_news():
 
 def render_market_brief():
     """市场简报模块（增加上证指数技术指标 + 独立权重配置）"""
-    st.markdown(f"### {t()['module1_title']}")
-
-    # 右上角：权重配置 + 刷新按钮
-    col_title, col_refresh, col_weight = st.columns([6, 1, 1])
+    # 标题与刷新/权重按钮同一行，按钮靠最右
+    col_title, col_refresh, col_weight = st.columns([8, 1, 1], vertical_alignment="center")
+    with col_title:
+        st.markdown(f"### {t()['module1_title']}")
     with col_weight:
         render_weight_config_popover("market_brief", "市场简报")
     with col_refresh:
@@ -5837,11 +5837,11 @@ def render_market_brief():
 
     # ==================== 龙头股关注模块（三栏：我关注的 / 当前热门 / 真热点板块） ====================
     with st.container():
-        st.markdown("#### 🎯 龙头股关注")
-        st.caption("分三类查看：您关注的板块龙头、当前市场热门龙头、来自多周期真热点板块的龙头")
-
-        col_refresh1, col_refresh2, col_refresh3 = st.columns([3, 1, 3])
-        with col_refresh2:
+        # 标题与刷新按钮同一行，按钮靠最右
+        col_title, col_refresh = st.columns([9, 1], vertical_alignment="center")
+        with col_title:
+            st.markdown("#### 🎯 龙头股关注")
+        with col_refresh:
             if guard_button("🔄 刷新龙头股", key="refresh_leader_stocks", use_container_width=True):
                 with st.spinner("正在重新计算龙头股..."):
                     success, msg = refresh_leader_stocks_for_user(
@@ -5849,6 +5849,7 @@ def render_market_brief():
                 (st.success if success else st.error)(msg)
                 if success:
                     st.rerun()
+        st.caption("分三类查看：您关注的板块龙头、当前市场热门龙头、来自多周期真热点板块的龙头")
 
         def _leader_card(sector, name, pct, code="", tag="", key_suffix=""):
             with st.container(border=True):
@@ -5925,10 +5926,10 @@ def render_market_brief():
 
 def render_recommended_pool():
     """推荐股票池模块（独立权重配置）"""
-    st.markdown(f"### {t()['module2_title']}")
-    
-    # 右上角：权重配置
-    col_title, col_weight = st.columns([6, 1])
+    # 标题与权重按钮同一行，按钮靠最右
+    col_title, col_weight = st.columns([9, 1], vertical_alignment="center")
+    with col_title:
+        st.markdown(f"### {t()['module2_title']}")
     with col_weight:
         render_weight_config_popover("recommended", "推荐股票池")
     
@@ -6130,10 +6131,10 @@ def render_recommended_pool():
 
 def render_stock_analysis():
     """个股分析模块（K线图连续显示版 + 独立权重配置）"""
-    st.markdown(f"### {t()['module3_title']}")
-    
-    # 右上角：权重配置
-    col_title, col_weight = st.columns([6, 1])
+    # 标题与权重按钮同一行，按钮靠最右
+    col_title, col_weight = st.columns([9, 1], vertical_alignment="center")
+    with col_title:
+        st.markdown(f"### {t()['module3_title']}")
     with col_weight:
         render_weight_config_popover("stock_analysis", "个股分析")
     
@@ -6346,10 +6347,10 @@ def render_stock_analysis():
 
 def render_backtest():
     """回测功能模块（天数选择版 + 参数保存 + 独立权重配置）"""
-    st.markdown(f"### {t()['module4_title']}")
-    
-    # 右上角：权重配置（统一到模块右上角）
-    col_title, col_weight = st.columns([6, 1])
+    # 标题与权重按钮同一行，按钮靠最右
+    col_title, col_weight = st.columns([9, 1], vertical_alignment="center")
+    with col_title:
+        st.markdown(f"### {t()['module4_title']}")
     with col_weight:
         render_weight_config_popover("backtest", "回测功能")
     
@@ -6748,10 +6749,10 @@ def place_gm_order(stock_code: str, volume: int, price: float, side: str = "buy"
 
 def render_live_signals():
     """实操信号模块 + 掘金一键下单 + 实操池管理 + 独立权重配置"""
-    st.markdown(f"### {t()['module5_title']}")
-    
-    # 右上角：权重配置 + 刷新按钮
-    col_title, col_refresh, col_weight = st.columns([6, 1, 1])
+    # 标题与刷新/权重按钮同一行，按钮靠最右
+    col_title, col_refresh, col_weight = st.columns([8, 1, 1], vertical_alignment="center")
+    with col_title:
+        st.markdown(f"### {t()['module5_title']}")
     with col_weight:
         render_weight_config_popover("live_signals", "实操信号")
     with col_refresh:
@@ -7699,6 +7700,11 @@ def render_main_app():
     
     st.markdown("---")
     
+    # 最顶部：10大重点财经新闻
+    with st.container():
+        render_finance_news()
+        st.markdown("---")
+    
     with st.spinner("加载数据中..."):
         if TUSHARE_AVAILABLE and not STOCK_NAME_CACHE:
             load_stock_name_cache()
@@ -7711,9 +7717,6 @@ def render_main_app():
     # 模块1：市场简报
     with st.container():
         render_market_brief()
-        st.markdown("---")
-        # 市场简报下方：10大重点财经新闻
-        render_finance_news()
         st.markdown("---")
     
     # 模块2：推荐股票池
