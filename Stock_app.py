@@ -3164,6 +3164,80 @@ def validate_stock_code(code: str) -> Tuple[bool, str]:
         return False, f"无法识别股票代码: {code}，请检查后重试"
 
 
+# ==================== 免登录浏览 + 操作弹窗登录 ====================
+
+_ORIG_ST_BUTTON = st.button
+
+
+def _apply_sign_in(user_id, user_email, access_token, refresh_token, action_hint=""):
+    """登录成功后统一写入 session_state 并刷新页面"""
+    st.session_state.authenticated = True
+    st.session_state.user_id = user_id
+    st.session_state.user_email = user_email
+    st.session_state.access_token = access_token
+    st.session_state.refresh_token = refresh_token
+    st.session_state.token_expiry = time.time() + 3600
+    st.session_state.show_paywall = False
+    if action_hint:
+        st.session_state["pending_action"] = action_hint
+    st.rerun()
+
+
+@st.dialog("🔐 登录 / 注册")
+def _open_login_dialog(action_hint: str = ""):
+    """游客点击需登录的操作时弹出的登录窗口（复用 sign_in / sign_up）"""
+    if action_hint:
+        st.caption(f"登录后即可使用「{action_hint}」功能，您的个人配置将自动同步。")
+    tab_login, tab_reg = st.tabs([t()["login_btn"], t()["register"]])
+    with tab_login:
+        with st.form("dlg_login_form", border=False):
+            email = st.text_input(t()["email"], key="dlg_login_email")
+            password = st.text_input(t()["password"], type="password", key="dlg_login_pwd")
+            submitted = st.form_submit_button(t()["login_btn"], type="primary", use_container_width=True)
+            if submitted:
+                if not email or not password:
+                    st.warning("请填写邮箱和密码")
+                else:
+                    with st.spinner("登录中..."):
+                        success, msg, user_id, user_email, access_token, refresh_token = sign_in(email, password)
+                        if success:
+                            _apply_sign_in(user_id, user_email, access_token, refresh_token, action_hint)
+                        else:
+                            st.error(msg)
+    with tab_reg:
+        with st.form("dlg_register_form", border=False):
+            email = st.text_input(t()["email"], key="dlg_reg_email")
+            password = st.text_input(t()["password"], type="password", key="dlg_reg_pwd")
+            confirm = st.text_input(t()["confirm_password"], type="password", key="dlg_reg_confirm")
+            submitted = st.form_submit_button(t()["register_btn"], type="primary", use_container_width=True)
+            if submitted:
+                if not email or not password:
+                    st.warning("请填写邮箱和密码")
+                elif password != confirm:
+                    st.warning("两次输入的密码不一致")
+                elif len(password) < 6:
+                    st.warning("密码长度至少6位")
+                else:
+                    with st.spinner("注册中..."):
+                        success, msg, user_id = sign_up(email, password)
+                        if success:
+                            st.success(msg + "，请切换到「登录」标签登录")
+                        else:
+                            st.error(msg)
+
+
+def guard_button(label, *args, **kwargs):
+    """
+    需登录的操作按钮：游客点击时弹出登录窗口且不执行操作；
+    已登录用户点击行为与 st.button 完全一致。
+    """
+    clicked = _ORIG_ST_BUTTON(label, *args, **kwargs)
+    if clicked and not st.session_state.get("authenticated"):
+        _open_login_dialog(str(label))
+        return False
+    return clicked
+
+
 # ==================== 登录/注册UI组件 ====================
 
 def render_login_form():
@@ -4934,7 +5008,7 @@ def render_weight_config_popover(module_name: str, target_module_title: str):
             }
             save_module_weights(module_name, new_weights)
         
-        # 重置按钮（重置为该模块的默认权重）
+        # 重置按钮（重置为该模块的默认权重；权重仅存 session_state，游客可用）
         if st.button("重置为默认值", key=f"{module_name}_reset_weights", use_container_width=True):
             save_module_weights(module_name, get_module_default_weights(module_name))
             st.rerun()
@@ -5051,7 +5125,7 @@ def render_market_brief():
     with col_weight:
         render_weight_config_popover("market_brief", "市场简报")
     with col_refresh:
-        refresh_btn = st.button(t()["refresh"], key="refresh_brief", use_container_width=True)
+        refresh_btn = guard_button(t()["refresh"], key="refresh_brief", use_container_width=True)
 
     last_update = get_last_update_time("market_brief")
     st.caption(f"📅 最后更新: {last_update}")
@@ -5218,7 +5292,7 @@ def render_market_brief():
                         with c4:
                             st.caption(f"领涨: {s.get('leading_name') or '--'}")
                             lcode = s.get('leading_code', '')
-                            if lcode and st.button("➕关注", key=f"truehot_add_{idx}_{s['code']}"):
+                            if lcode and guard_button("➕关注", key=f"truehot_add_{idx}_{s['code']}"):
                                 _code = lcode if lcode.endswith(('.SH','.SZ')) else lcode
                                 ok, msg = add_to_recommended_pool(
                                     st.session_state.user_id, _code, s.get('leading_name',''),
@@ -5237,7 +5311,7 @@ def render_market_brief():
             # 刷新按钮
             col1, col2, col3 = st.columns([2, 1, 2])
             with col2:
-                if st.button("🔄 刷新热度", key="refresh_main_hot", use_container_width=True):
+                if guard_button("🔄 刷新热度", key="refresh_main_hot", use_container_width=True):
                     with st.spinner("正在获取最新板块热度..."):
                         # 调用 Tushare 获取最新数据并更新数据库
                         success, msg = merge_and_save_user_hot_sectors(
@@ -5263,6 +5337,20 @@ def render_market_brief():
                 key=lambda s: s.get('hot_score', 0) or 0,
                 reverse=True
             )[:10]
+
+            # 游客无个人缓存，直接展示公开的系统热度榜（与登录用户可见内容一致）
+            if not system_hot_sectors and not st.session_state.get("authenticated"):
+                public_hot = get_system_hot_sectors_from_tushare(limit=10)
+                system_hot_sectors = [
+                    {
+                        "sector_name": s.get("name", ""),
+                        "sector_code": s.get("code", ""),
+                        "hot_score": s.get("hot_score", 50),
+                        "pct_chg": s.get("pct_chg", 0),
+                        "leading_name": s.get("leading_name", "--"),
+                    }
+                    for s in public_hot
+                ]
             
             # 获取当前用户的预设板块名称列表（用于判断是否已添加）
             preset_sectors = get_user_preset_sectors_from_db(
@@ -5303,7 +5391,7 @@ def render_market_brief():
                             if sector_name in preset_names:
                                 st.success("✅ 已添加")
                             else:
-                                if st.button("➕ 添加", key=f"add_hot_main_{idx}_{sector_name}"):
+                                if guard_button("➕ 添加", key=f"add_hot_main_{idx}_{sector_name}"):
                                     success, msg = add_user_preset_sector(
                                         st.session_state.user_id,
                                         sector_name,
@@ -5331,7 +5419,7 @@ def render_market_brief():
             # 刷新按钮（手动更新缓存数据）
             col_refresh1, col_refresh2, col_refresh3 = st.columns([3, 1, 3])
             with col_refresh2:
-                if st.button("🔄 刷新板块数据", key="refresh_tab2_data", use_container_width=True):
+                if guard_button("🔄 刷新板块数据", key="refresh_tab2_data", use_container_width=True):
                     with st.spinner("正在获取最新板块数据..."):
                         # 调用 merge_and_save_user_hot_sectors 更新缓存
                         success, msg = merge_and_save_user_hot_sectors(
@@ -5420,7 +5508,7 @@ def render_market_brief():
                         help="输入关键词搜索板块"
                     )
                 with col2:
-                    if st.button("➕ 添加到列表", key="add_sector_btn_main", use_container_width=True):
+                    if guard_button("➕ 添加到列表", key="add_sector_btn_main", use_container_width=True):
                         if len(preset_sectors) >= 20:
                             st.warning("热点板块已达上限（20个）")
                         else:
@@ -5504,7 +5592,7 @@ def render_market_brief():
                             st.write(pct_display)
                     
                     with col5:
-                        if st.button("🗑️", key=f"del_main_{sector.get('sector_name')}_{idx}"):
+                        if guard_button("🗑️", key=f"del_main_{sector.get('sector_name')}_{idx}"):
                             success, msg = delete_user_preset_sector(
                                 st.session_state.user_id,
                                 sector.get('sector_name'),
@@ -5530,7 +5618,7 @@ def render_market_brief():
 
         col_refresh1, col_refresh2, col_refresh3 = st.columns([3, 1, 3])
         with col_refresh2:
-            if st.button("🔄 刷新龙头股", key="refresh_leader_stocks", use_container_width=True):
+            if guard_button("🔄 刷新龙头股", key="refresh_leader_stocks", use_container_width=True):
                 with st.spinner("正在重新计算龙头股..."):
                     success, msg = refresh_leader_stocks_for_user(
                         st.session_state.user_id, st.session_state.get("access_token"))
@@ -5552,7 +5640,7 @@ def render_market_brief():
                     st.caption("⚪ 0.00%")
                 # key 必须全局唯一：三个 Tab 可能出现相同板块+龙头，需带 Tab 与序号前缀
                 _btn_key = f"lead_add_{key_suffix or 'x'}_{sector}_{name}"
-                if code and st.button("➕关注", key=_btn_key):
+                if code and guard_button("➕关注", key=_btn_key):
                     ok, msg = add_to_recommended_pool(
                         st.session_state.user_id, code, name, source="龙头关注",
                         access_token=st.session_state.get("access_token"))
@@ -5633,7 +5721,7 @@ def render_recommended_pool():
             label_visibility="collapsed"
         )
     with col2:
-        if st.button("➕ 添加", key="add_stock_btn", use_container_width=True):
+        if guard_button("➕ 添加", key="add_stock_btn", use_container_width=True):
             if new_stock:
                 is_valid, formatted_code = validate_stock_code(new_stock)
                 if is_valid:
@@ -5650,7 +5738,7 @@ def render_recommended_pool():
                 else:
                     st.error(formatted_code)
     with col3:
-        refresh = st.button(t()["refresh"], key="refresh_pool", use_container_width=True)
+        refresh = guard_button(t()["refresh"], key="refresh_pool", use_container_width=True)
     with col4:
         current_count = len(get_recommended_pool(st.session_state.user_id, st.session_state.get("access_token")))
         st.caption(f"📊 当前: {current_count}/{MAX_RECOMMENDED_STOCKS}")
@@ -5774,13 +5862,13 @@ def render_recommended_pool():
                 st.caption(reasons[:50] + "..." if len(reasons) > 50 else reasons)
             
             with col5:
-                if st.button("📊 分析", key=f"analyze_{stock['stock_code']}_{idx}"):
+                if guard_button("📊 分析", key=f"analyze_{stock['stock_code']}_{idx}"):
                     st.session_state.analyze_code = stock['stock_code']
                     st.session_state.analyze_name = stock['stock_name']
                     st.rerun()
             
             with col6:
-                if st.button("🗑️", key=f"del_{stock['stock_code']}_{idx}"):
+                if guard_button("🗑️", key=f"del_{stock['stock_code']}_{idx}"):
                     supabase_request(
                         "DELETE", 
                         "recommended_pool",
@@ -5791,7 +5879,7 @@ def render_recommended_pool():
     
     col1, col2, col3 = st.columns([1, 1, 4])
     with col1:
-        if st.button("🗑️ 清空所有", key="clear_pool", use_container_width=True):
+        if guard_button("🗑️ 清空所有", key="clear_pool", use_container_width=True):
             for s in stocks:
                 supabase_request(
                     "DELETE", 
@@ -5801,7 +5889,7 @@ def render_recommended_pool():
                 )
             st.rerun()
     with col2:
-        if st.button("📋 移到回测池", key="move_to_backtest", use_container_width=True):
+        if guard_button("📋 移到回测池", key="move_to_backtest", use_container_width=True):
             for s in stocks:
                 add_to_backtest_pool(st.session_state.user_id, s["stock_code"], s.get("stock_name", ""), st.session_state.get("access_token"))
                 supabase_request(
@@ -5838,7 +5926,7 @@ def render_stock_analysis():
             label_visibility="collapsed"
         )
     with col2:
-        if st.button("🔍 分析", key="analyze_btn", use_container_width=True):
+        if guard_button("🔍 分析", key="analyze_btn", use_container_width=True):
             if stock_code:
                 is_valid, formatted = validate_stock_code(stock_code)
                 if is_valid:
@@ -6004,7 +6092,7 @@ def render_stock_analysis():
         
         col1, col2 = st.columns(2)
         with col1:
-            if st.button("➕ 添加到推荐池", use_container_width=True):
+            if guard_button("➕ 添加到推荐池", use_container_width=True):
                 success, msg = add_to_recommended_pool(
                     st.session_state.user_id, stock_code, score_result['stock_name'], source="user",
                     score=score_result["total_score"],
@@ -6015,7 +6103,7 @@ def render_stock_analysis():
                 else:
                     st.error(msg)
         with col2:
-            if st.button("📋 添加到回测池", use_container_width=True):
+            if guard_button("📋 添加到回测池", use_container_width=True):
                 success, msg = add_to_backtest_pool(
                     st.session_state.user_id, stock_code, score_result['stock_name'],
                     access_token=st.session_state.get("access_token")
@@ -6025,7 +6113,7 @@ def render_stock_analysis():
                 else:
                     st.error(msg)
         
-        if st.button("清除", key="clear_analyze"):
+        if guard_button("清除", key="clear_analyze"):
             st.session_state.analyze_code = ""
             st.rerun()
 
@@ -6058,7 +6146,7 @@ def render_backtest():
             label_visibility="collapsed"
         )
     with col2:
-        if st.button("添加", key="backtest_add_btn", use_container_width=True):
+        if guard_button("添加", key="backtest_add_btn", use_container_width=True):
             if add_stock_code:
                 is_valid, formatted = validate_stock_code(add_stock_code)
                 if is_valid:
@@ -6090,7 +6178,7 @@ def render_backtest():
             with col1:
                 st.write(f"{stock['stock_code']} ({stock.get('stock_name', '')})")
             with col2:
-                if st.button("🗑️", key=f"del_backtest_{stock['stock_code']}"):
+                if guard_button("🗑️", key=f"del_backtest_{stock['stock_code']}"):
                     remove_from_backtest_pool(st.session_state.user_id, stock['stock_code'], st.session_state.get("access_token"))
                     st.rerun()
         st.caption(f"共 {len(stocks)} 只股票")
@@ -6188,7 +6276,7 @@ def render_backtest():
     # 参数操作按钮（只保留保存和重置，权重配置已移到右上角）
     col1, col2 = st.columns(2)
     with col1:
-        if st.button("💾 保存参数", key="save_backtest_params", use_container_width=True):
+        if guard_button("💾 保存参数", key="save_backtest_params", use_container_width=True):
             save_data = {
                 "tech_weights": get_module_weights("backtest"),  # 使用模块权重
                 "buy_threshold": st.session_state.temp_backtest_params["buy_threshold"],
@@ -6205,7 +6293,7 @@ def render_backtest():
                 st.error("保存失败")
     
     with col2:
-        if st.button("🔄 重置默认", key="reset_backtest_params", use_container_width=True):
+        if guard_button("🔄 重置默认", key="reset_backtest_params", use_container_width=True):
             if reset_user_backtest_settings(st.session_state.user_id, st.session_state.get("access_token")):
                 # 同时重置模块权重
                 save_module_weights("backtest", TECH_WEIGHTS.copy())
@@ -6225,7 +6313,7 @@ def render_backtest():
     # 运行回测按钮
     col1, col2 = st.columns([1, 4])
     with col1:
-        run_btn = st.button("📊 运行回测", key="run_backtest", use_container_width=True, type="primary")
+        run_btn = guard_button("📊 运行回测", key="run_backtest", use_container_width=True, type="primary")
     
     if run_btn:
         if not stocks:
@@ -6443,7 +6531,7 @@ def render_live_signals():
     with col_weight:
         render_weight_config_popover("live_signals", "实操信号")
     with col_refresh:
-        if st.button(t()["refresh"], key="refresh_signals", use_container_width=True):
+        if guard_button(t()["refresh"], key="refresh_signals", use_container_width=True):
             if not consume_free_trial(st.session_state.user_id, st.session_state.get("access_token")):
                 st.warning("免费次数已用完，请升级到专业版")
             else:
@@ -6477,7 +6565,7 @@ def render_live_signals():
     with col3:
         price_input = st.number_input("成本价", min_value=0.0, value=0.0, step=0.5, key="live_price", label_visibility="collapsed")
     with col4:
-        if st.button("➕ 添加到实操池", key="add_live_btn", use_container_width=True):
+        if guard_button("➕ 添加到实操池", key="add_live_btn", use_container_width=True):
             if add_live_stock:
                 is_valid, formatted = validate_stock_code(add_live_stock)
                 if is_valid:
@@ -6538,10 +6626,10 @@ def render_live_signals():
             with col1:
                 st.caption(f"{stock['stock_code']} ({stock.get('stock_name', '')})")
             with col2:
-                if st.button("编辑", key=f"edit_live_{stock['stock_code']}"):
+                if guard_button("编辑", key=f"edit_live_{stock['stock_code']}"):
                     st.session_state.edit_live_stock = stock
             with col3:
-                if st.button("删除", key=f"del_live_{stock['stock_code']}"):
+                if guard_button("删除", key=f"del_live_{stock['stock_code']}"):
                     remove_from_live_pool(st.session_state.user_id, stock['stock_code'], st.session_state.get("access_token"))
                     st.rerun()
         
@@ -6554,11 +6642,11 @@ def render_live_signals():
                 new_shares = st.number_input("股数", value=edit_stock.get("shares", 0), step=100, key="edit_shares")
             with col2:
                 new_avg_cost = st.number_input("成本价", value=float(edit_stock.get("avg_cost", 0)), step=0.5, key="edit_avg_cost")
-            if st.button("保存修改", key="save_edit_live"):
+            if guard_button("保存修改", key="save_edit_live"):
                 update_live_pool_prices(st.session_state.user_id, edit_stock['stock_code'], new_shares, new_avg_cost, st.session_state.get("access_token"))
                 st.session_state.edit_live_stock = None
                 st.rerun()
-            if st.button("取消", key="cancel_edit_live"):
+            if guard_button("取消", key="cancel_edit_live"):
                 st.session_state.edit_live_stock = None
                 st.rerun()
     else:
@@ -6672,7 +6760,7 @@ def render_live_signals():
                     st.caption(f"{price_source}: ¥{price:.2f}" if price else "价格不可用")
                     confirm_key = f"confirm_order_{signal['stock_code']}_{idx}"
                     confirmed = st.checkbox("确认下单", key=confirm_key, help="勾选后才会真正向券商下单")
-                    if st.button(f"🤖 下单", key=f"order_{signal['stock_code']}_{idx}", use_container_width=True, disabled=not confirmed):
+                    if guard_button(f"🤖 下单", key=f"order_{signal['stock_code']}_{idx}", use_container_width=True, disabled=not confirmed):
                         if price is None:
                             st.error("无法获取有效价格，已拒绝下单")
                         else:
@@ -7275,6 +7363,12 @@ def render_sidebar():
                     st.rerun()
             
             st.markdown("---")
+        elif not st.session_state.get("admin_mode"):
+            # 游客：提示可免登录浏览，并提供主动登录入口
+            st.markdown('<div class="sidebar-user-info"><strong>👤 访客模式</strong><br>免登录浏览公开数据</div>', unsafe_allow_html=True)
+            if st.button("🔐 登录 / 注册", key="sidebar_guest_login", use_container_width=True):
+                _open_login_dialog()
+            st.markdown("---")
         
         st.markdown("### 🌍 市场选择")
         market = st.selectbox("选择市场", MARKET_OPTIONS, index=0, key="market_selector", label_visibility="collapsed")
@@ -7331,6 +7425,9 @@ def render_top_buttons():
                 if st.button("🚪", key="logout_btn", help="退出登录", use_container_width=True):
                     sign_out()
                     st.rerun()
+        elif not st.session_state.get("show_admin_login"):
+            if st.button("🔐", key="guest_login_btn", help="登录 / 注册", use_container_width=True):
+                _open_login_dialog()
 
 
 # ==================== 主页面 ====================
@@ -7358,17 +7455,25 @@ def render_main_app():
         show_paywall()
         return
     
-    # 获取用户名显示
-    username = st.session_state.user_email.split('@')[0] if st.session_state.user_email else st.session_state.user_email
-    st.markdown(f"<h3 style='text-align: left;'>{t()['welcome']}, {username}</h3>", unsafe_allow_html=True)
-    
+    is_guest = not st.session_state.get("authenticated")
     access_token = st.session_state.get("access_token")
     user_id = st.session_state.user_id
-    
-    profile = get_user_profile(user_id, access_token)
-    if profile.get("subscription_tier") == "free":
-        remaining = get_remaining_trials(user_id, access_token)
-        st.caption(f"📋 剩余免费次数: {remaining} | 升级专业版后无限使用")
+
+    if is_guest:
+        # 游客免登录浏览：公开简报直接看，点击刷新/添加/分析等操作时弹窗登录
+        st.markdown("<h3 style='text-align: left;'>👀 访客浏览模式</h3>", unsafe_allow_html=True)
+        st.info("可免费浏览市场简报与公开数据；点击「刷新 / 添加 / 关注 / 分析 / 下单」等操作按钮时，将弹出登录窗口。登录后即可保存个人配置与股票池。")
+        # 登录后提示用户可继续刚才的操作
+        pending_action = st.session_state.pop("pending_action", "")
+        if pending_action:
+            st.toast(f"✅ 登录成功，请再次点击「{pending_action}」继续操作")
+    else:
+        username = st.session_state.user_email.split('@')[0] if st.session_state.user_email else st.session_state.user_email
+        st.markdown(f"<h3 style='text-align: left;'>{t()['welcome']}, {username}</h3>", unsafe_allow_html=True)
+        profile = get_user_profile(user_id, access_token)
+        if profile.get("subscription_tier") == "free":
+            remaining = get_remaining_trials(user_id, access_token)
+            st.caption(f"📋 剩余免费次数: {remaining} | 升级专业版后无限使用")
     
     st.markdown("---")
     
@@ -7436,13 +7541,7 @@ def main():
         render_admin_panel()
         return
     
-    if not st.session_state.authenticated:
-        if st.session_state.get("show_register", False):
-            render_register_form()
-        else:
-            render_login_form()
-        return
-    
+    # 免登录浏览：游客直接进入主页面，操作按钮通过 guard_button 弹窗登录
     render_main_app()
 
 
