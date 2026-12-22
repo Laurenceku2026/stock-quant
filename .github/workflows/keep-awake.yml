@@ -1,14 +1,16 @@
 name: Keep Awake - Prevent Streamlit Hibernation
 
 # Streamlit Community Cloud 免费版规则（2026）：
-# 连续 12 小时无访问即自动休眠，访客需点 "Yes, get this app back up!" 唤醒。
-# push/commit 不再能唤醒已休眠的 app，只有真实访问才重置计时器。
-# 本工作流每 6 小时访问一次全部 Streamlit Cloud 应用，确保任意 12 小时窗口内都有流量，
-# 从而避免休眠、无需手动唤醒。间隔 6h < 12h，为 GitHub Actions 调度延迟留足余量。
+# 连续 12 小时无「真实浏览器会话」即自动休眠，访客需点 "Yes, get this app back up!" 唤醒。
+# 关键：裸 HTTP GET / curl 只返回静态 SPA 外壳 (<div id="root"></div>)，不会建立
+# /_stcore/stream WebSocket、不会启动 Python 容器，因此不能重置休眠计时器。
+# 必须用真实浏览器加载 JS 并建立 WebSocket，才能有效保活/唤醒。
+# 本工作流每 4 小时用 Playwright Chromium 访问全部 13 个应用（含门户子应用），
+# 自动点掉休眠门，直到 WebSocket 连通；间隔 4h << 12h，留足调度延迟余量。
 
 on:
   schedule:
-    - cron: '17 */6 * * *'   # 每 6 小时一次，错开整点（UTC 00:17/06:17/12:17/18:17 = 北京 08:17/14:17/20:17/02:17）
+    - cron: '17 */4 * * *'   # 每 4 小时一次，错开整点（UTC 01:17/05:17/... = 北京 09:17/13:17/...）
   workflow_dispatch:         # 支持在 Actions 页手动 Run workflow
 
 jobs:
@@ -17,41 +19,18 @@ jobs:
     # 仅在本仓库运行，避免 fork 误触发
     if: github.repository == 'Laurenceku2026/stock-quant'
     steps:
-      - name: Visit all Streamlit Cloud apps to reset inactivity timers
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Playwright + Chromium
         run: |
-          APPS=(
-            "https://stock-quant-strategy.streamlit.app/"
-            "https://techlife-app.streamlit.app/"
-            "https://sigma-bazi.streamlit.app/"
-            "https://hkjc-horse-racing.streamlit.app/"
-            "https://marksix-ml.streamlit.app/"
-            "https://double-color-ball.streamlit.app/"
-            "https://ai-app-design-dfmea.streamlit.app/"
-            "https://appuct-feasibility-analysis.streamlit.app/"
-            "https://ai-design-dfmea.streamlit.app/"
-            "https://dfss-stack-tolerance-analysis.streamlit.app/"
-            "https://healthy-light-calculator.streamlit.app/"
-          )
-          failed=0
-          for url in "${APPS[@]}"; do
-            ck="$(mktemp)"
-            body="$(mktemp)"
-            # 带 cookie jar 跟随重定向：Streamlit 首次访问会 303 到 /-/login 设 cookie，
-            # 保留 cookie 后再次请求即可返回 200，产生一次有效访问流量。
-            code="$(curl -sSL -c "$ck" -b "$ck" -o "$body" -w "%{http_code}" --max-time 60 "$url" 2>/dev/null)"
-            rc=$?
-            rm -f "$ck"
-            name="${url#https://}"
-            if [ "$rc" -ne 0 ]; then
-              echo "ERR  $name -> curl exit $rc"
-              failed=$((failed+1))
-            elif grep -qiE "gone to sleep|get this app back up|in the oven" "$body"; then
-              echo "ZZZ  $name -> $code (休眠页，需唤醒)"
-              failed=$((failed+1))
-            else
-              echo "OK   $name -> $code"
-            fi
-            rm -f "$body"
-          done
-          echo "---"
-          echo "done, slept/errored=$failed / ${#APPS[@]}"
+          pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Wake all Streamlit apps via real browser
+        run: python scripts/keep_awake.py
