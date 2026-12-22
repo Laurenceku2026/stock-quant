@@ -517,6 +517,39 @@ def get_last_update_time(module_name: str) -> str:
     return st.session_state.last_update_time.get(module_name, "未更新")
 
 
+# ==================== 会话级数据缓存（避免每次 rerun 重复请求） ====================
+# 日线/板块热度数据按交易日变化，缓存 2 小时即可；用户点「刷新」时手动清空强制更新。
+# 关键：只在成功拿到有效数据时才写入缓存，失败时保留上一次成功的数据，不覆盖。
+APP_DATA_CACHE_TTL = 7200  # 2 小时
+
+
+def _get_session_cache(key: str, ttl: int = APP_DATA_CACHE_TTL):
+    """命中返回缓存数据，未命中/过期返回 None"""
+    cache = st.session_state.get("_app_data_cache", {})
+    entry = cache.get(key)
+    if entry and entry.get("ok") and (time.time() - entry["ts"] < ttl):
+        return entry["val"]
+    return None
+
+
+def _set_session_cache(key: str, val):
+    """仅当数据有效（非空）时写入缓存，失败时保留旧数据"""
+    ok = (
+        val is not None
+        and not (hasattr(val, "empty") and val.empty)
+        and not (isinstance(val, (list, dict)) and len(val) == 0)
+    )
+    if ok:
+        cache = st.session_state.get("_app_data_cache", {})
+        cache[key] = {"ts": time.time(), "val": val, "ok": True}
+        st.session_state["_app_data_cache"] = cache
+
+
+def clear_app_data_cache():
+    """清空会话数据缓存（用户点刷新时调用，强制重新拉取）"""
+    st.session_state["_app_data_cache"] = {}
+
+
 # ==================== Tushare 初始化 ====================
 class TushareHttpClient:
     """
@@ -1261,9 +1294,20 @@ def get_tushare_concept_members(concept_code: str) -> List[str]:
 def get_system_hot_sectors_from_tushare(limit: int = 10) -> List[Dict]:
     """
     从 Tushare dc_index 接口获取系统热度板块（基于昨日涨跌幅）
-    只返回在 concept 接口中存在的板块（确保名称一致）
+    会话级缓存：登录后只拉一次，失败保留旧数据，避免每次 rerun 重复请求。
     返回: [{"name": "板块名称", "code": "板块代码", "pct_chg": 涨跌幅, "hot_score": 热度分, "leading_stock": 领涨股代码, "leading_name": 领涨股名称}, ...]
     """
+    ck = f"sys_hot_{limit}"
+    hit = _get_session_cache(ck)
+    if hit is not None:
+        return list(hit)
+    res = _get_system_hot_sectors_uncached(limit)
+    _set_session_cache(ck, res)
+    return res
+
+
+def _get_system_hot_sectors_uncached(limit: int = 10) -> List[Dict]:
+    """获取系统热度板块（实际请求）"""
     if not TUSHARE_AVAILABLE:
         print("Tushare 不可用，无法获取系统热度板块")
         return []
@@ -1353,7 +1397,18 @@ def _is_pseudo_concept(name: str) -> bool:
 
 
 def _get_recent_trade_dates(n: int = 130) -> List[str]:
-    """获取最近 n 个交易日（升序），失败返回空列表"""
+    """获取最近 n 个交易日（升序），失败返回空列表（会话级缓存，交易日日历当天不变）"""
+    ck = f"trade_dates_{n}"
+    hit = _get_session_cache(ck, ttl=86400)
+    if hit is not None:
+        return list(hit)
+    dates = _get_recent_trade_dates_uncached(n)
+    _set_session_cache(ck, dates)
+    return dates
+
+
+def _get_recent_trade_dates_uncached(n: int = 130) -> List[str]:
+    """获取最近 n 个交易日（实际请求）"""
     if not TUSHARE_AVAILABLE or TUSHARE_PRO is None:
         return []
     try:
@@ -1377,7 +1432,19 @@ def get_true_hot_sectors(limit: int = 10) -> List[Dict]:
       3) 每个板块在各周期算"分位排名"，短/中/长共振 = 真热点
       4) 真热度 = 日30% + 周35% + 月35%；resonance=四个周期均进前50%的个数
     返回字段含 short/mid/long 各自热度分与共振数，供UI分栏展示。
+    会话级缓存：多周期计算较重，登录后只算一次，失败保留旧数据。
     """
+    ck = f"true_hot_{limit}"
+    hit = _get_session_cache(ck)
+    if hit is not None:
+        return list(hit)
+    res = _get_true_hot_sectors_uncached(limit)
+    _set_session_cache(ck, res)
+    return res
+
+
+def _get_true_hot_sectors_uncached(limit: int = 10) -> List[Dict]:
+    """真热点板块 TOP N（实际计算）"""
     empty = []
     if not TUSHARE_AVAILABLE or TUSHARE_PRO is None:
         return empty
@@ -3367,9 +3434,20 @@ print("=" * 60)
 # ============================================================
 
 # ==================== Tushare 数据获取 ====================
-@tushare_request_with_retry
 def get_stock_daily(ts_code: str, days: int = 120) -> pd.DataFrame:
-    """获取股票或指数日线数据"""
+    """获取股票或指数日线数据（会话级缓存：登录后只拉一次，失败保留旧数据）"""
+    ck = f"daily_{ts_code}_{days}"
+    hit = _get_session_cache(ck)
+    if hit is not None:
+        return hit.copy()
+    df = _get_stock_daily_uncached(ts_code, days)
+    _set_session_cache(ck, df)
+    return df
+
+
+@tushare_request_with_retry
+def _get_stock_daily_uncached(ts_code: str, days: int = 120) -> pd.DataFrame:
+    """获取股票或指数日线数据（实际请求）"""
     if not TUSHARE_AVAILABLE or TUSHARE_PRO is None:
         return pd.DataFrame()  # 返回空 DataFrame，不是 None
     
@@ -5116,6 +5194,142 @@ def get_index_technical_indicators(index_code: str = "000001.SH") -> Dict:
 
 # ==================== 模块1：市场简报 ====================
 
+# ==================== 10大重点财经新闻（Google News RSS） ====================
+# 无需 API Key，聚合美联储/加息、关税、贸易战、中美最新政策等主题；
+# 用标准库解析 RSS，缓存 30 分钟，失败保留上一次成功数据，避免拖慢页面。
+# (主题标签, 查询词, hl, gl, ceid, TOP10 配额)
+FINANCE_NEWS_QUERIES = [
+    ("🏦 美联储/加息", "Federal Reserve interest rate OR Fed rate hike OR FOMC when:2d", "en-US", "US", "US:en", 3),
+    ("⚔️ 关税/贸易战", "tariff OR trade war when:2d", "en-US", "US", "US:en", 3),
+    ("🏛️ 美国政策", "White House OR US policy OR executive order when:2d", "en-US", "US", "US:en", 2),
+    ("🇨🇳 政策/宏观", "美联储 OR 加息 OR 降息 OR 关税 OR 贸易战 OR 央行 OR 降准 OR A股 OR 美股 when:2d", "zh-CN", "CN", "CN:zh-Hans", 2),
+]
+
+# 过滤明显无关或敏感的噪声条目，保证财经简报纯粹
+_FINANCE_NEWS_EXCLUDE = (
+    "住房公积金", "入境游", "学术论坛", "研讨会", "旅行", "旅游", "彩票",
+    "藏人", "达赖", "同化政策", "宗教", "球赛", "明星", "娱乐",
+)
+
+
+def _fetch_finance_news_uncached(limit: int = 10) -> List[Dict]:
+    """抓取 Google News RSS 多主题财经新闻，按主题配额+时间排序、去重、过滤噪声"""
+    import xml.etree.ElementTree as ET
+    from email.utils import parsedate_to_datetime
+    import urllib.parse
+
+    buckets: Dict[str, List[Dict]] = {}
+    seen = set()
+    for topic, q, hl, gl, ceid, _quota in FINANCE_NEWS_QUERIES:
+        time.sleep(0.4)  # 主题间轻微节流，降低 Google News 限流概率
+        url = ("https://news.google.com/rss/search?q="
+               + urllib.parse.quote(q) + f"&hl={hl}&gl={gl}&ceid={ceid}")
+        bucket = []
+        root = None
+        # Google News 偶发返回限流页（"Sorry..."），重试两次并稍作间隔
+        for attempt in range(3):
+            try:
+                resp = requests.get(url, timeout=12, headers={"User-Agent": "Mozilla/5.0"})
+                if resp.status_code == 200 and resp.content.lstrip().startswith(b"<?xml"):
+                    root = ET.fromstring(resp.content)
+                    break
+            except Exception as e:
+                print(f"抓取财经新闻失败 [{topic}] 第{attempt+1}次: {e}")
+            time.sleep(0.8 * (attempt + 1))
+        if root is None:
+            buckets[topic] = bucket
+            continue
+        try:
+            for item in root.findall(".//item"):
+                raw_title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                pub = (item.findtext("pubDate") or "").strip()
+                src_el = item.find("source")
+                source = (src_el.text or "").strip() if src_el is not None else ""
+                if not raw_title or not link:
+                    continue
+                # 去掉标题末尾的 " - 来源"（来源单独展示）
+                title = raw_title
+                if source and title.endswith(" - " + source):
+                    title = title[:-(len(source) + 3)].strip()
+                if any(kw in title for kw in _FINANCE_NEWS_EXCLUDE):
+                    continue
+                key = title.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    dt = parsedate_to_datetime(pub)
+                    ts = dt.timestamp()
+                    pub_bj = dt.astimezone(BEIJING_TZ).strftime("%m-%d %H:%M")
+                except Exception:
+                    ts, pub_bj = 0.0, ""
+                bucket.append({
+                    "title": title, "source": source, "link": link,
+                    "pub_date": pub_bj, "topic": topic, "ts": ts,
+                })
+        except Exception as e:
+            print(f"抓取财经新闻失败 [{topic}]: {e}")
+        bucket.sort(key=lambda x: x["ts"], reverse=True)
+        buckets[topic] = bucket
+
+    # 按主题配额取，保证 TOP10 覆盖美联储/加息、关税/贸易战、美国政策、中国宏观
+    picked = []
+    used = set()
+    for topic, _q, _hl, _gl, _ceid, quota in FINANCE_NEWS_QUERIES:
+        for n in buckets.get(topic, [])[:quota]:
+            if n["link"] not in used:
+                picked.append(n)
+                used.add(n["link"])
+    # 不足 limit 时从剩余按时间补齐
+    if len(picked) < limit:
+        rest = [n for b in buckets.values() for n in b if n["link"] not in used]
+        rest.sort(key=lambda x: x["ts"], reverse=True)
+        for n in rest:
+            if len(picked) >= limit:
+                break
+            picked.append(n)
+            used.add(n["link"])
+    picked.sort(key=lambda x: x["ts"], reverse=True)
+    return picked[:limit]
+
+
+def get_finance_news(limit: int = 10) -> List[Dict]:
+    """获取10大重点财经新闻（缓存30分钟；失败保留上一次成功数据）"""
+    ck = "finance_news_v1"
+    hit = _get_session_cache(ck, ttl=1800)
+    if hit is not None:
+        return list(hit)[:limit]
+    res = _fetch_finance_news_uncached(max(limit, 30))
+    if res:
+        _set_session_cache(ck, res)
+        return res[:limit]
+    # 兜底：返回上一次成功的缓存（即使已过期），避免空白
+    entry = st.session_state.get("_app_data_cache", {}).get(ck)
+    if entry and entry.get("ok"):
+        return list(entry["val"])[:limit]
+    return []
+
+
+def render_finance_news():
+    """市场简报下方：10大重点财经新闻"""
+    st.markdown("#### 📰 十大重点财经新闻")
+    st.caption("聚焦美联储/加息、关税、贸易战与中美最新政策 · 来源 Google News 聚合，点击标题跳转原文 · 每 30 分钟更新")
+    with st.spinner("正在获取最新财经新闻..."):
+        news = get_finance_news(limit=10)
+    if not news:
+        st.info("财经新闻暂时无法获取，请稍后点击刷新重试。")
+        return
+    for i, n in enumerate(news, 1):
+        title = (n["title"] or "").replace("|", "｜")
+        src = (n["source"] or "未知来源").replace("|", "｜")
+        st.markdown(
+            f"{i}. **[{title}]({n['link']})**  \n"
+            f"   <span style='color:#888;font-size:0.85em;'>{n['topic']} · {src} · {n['pub_date']}</span>",
+            unsafe_allow_html=True,
+        )
+
+
 def render_market_brief():
     """市场简报模块（增加上证指数技术指标 + 独立权重配置）"""
     st.markdown(f"### {t()['module1_title']}")
@@ -5134,6 +5348,7 @@ def render_market_brief():
         if not consume_free_trial(st.session_state.user_id, st.session_state.get("access_token")):
             st.warning("免费次数已用完，请升级到专业版")
             return
+        clear_app_data_cache()  # 强制重新拉取日线/板块热度/真热点数据
         refresh_sector_cache()
         update_last_update_time("market_brief")
         st.rerun()
@@ -7460,10 +7675,8 @@ def render_main_app():
     user_id = st.session_state.user_id
 
     if is_guest:
-        # 游客免登录浏览：公开简报直接看，点击刷新/添加/分析等操作时弹窗登录
-        st.markdown("<h3 style='text-align: left;'>👀 访客浏览模式</h3>", unsafe_allow_html=True)
-        st.info("可免费浏览市场简报与公开数据；点击「刷新 / 添加 / 关注 / 分析 / 下单」等操作按钮时，将弹出登录窗口。登录后即可保存个人配置与股票池。")
-        # 登录后提示用户可继续刚才的操作
+        # 游客免登录浏览：不显示任何提示横幅，直接呈现简报
+        # 点击刷新/添加/分析等操作时弹窗登录
         pending_action = st.session_state.pop("pending_action", "")
         if pending_action:
             st.toast(f"✅ 登录成功，请再次点击「{pending_action}」继续操作")
@@ -7489,6 +7702,9 @@ def render_main_app():
     # 模块1：市场简报
     with st.container():
         render_market_brief()
+        st.markdown("---")
+        # 市场简报下方：10大重点财经新闻
+        render_finance_news()
         st.markdown("---")
     
     # 模块2：推荐股票池
