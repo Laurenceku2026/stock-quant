@@ -5654,21 +5654,29 @@ def render_market_brief():
             )
             
             if not preset_sectors:
-                # 如果为空，恢复默认板块
+                # 修复：原逻辑每次为空都写库并 st.rerun()，游客 user_id=None 写不进库、
+                # 读回仍为空 → 无限 rerun 死循环，页面一直"加载数据中"且永远走不到后面的
+                # 财经新闻模块。改为：游客直接本地默认展示；登录用户一会话只尝试恢复一次。
                 default_sectors = ["CPO概念", "人工智能", "半导体", "算力", "机器人"]
-                for sector_name in default_sectors:
-                    add_user_preset_sector(
+                is_authed = bool(st.session_state.get("authenticated"))
+                if is_authed and not st.session_state.get("_preset_restore_attempted", False):
+                    st.session_state["_preset_restore_attempted"] = True
+                    for sector_name in default_sectors:
+                        add_user_preset_sector(
+                            st.session_state.user_id,
+                            sector_name,
+                            sector_name,
+                            st.session_state.get("access_token")
+                        )
+                    preset_sectors = get_user_preset_sectors_from_db(
                         st.session_state.user_id,
-                        sector_name,
-                        sector_name,
                         st.session_state.get("access_token")
                     )
-                preset_sectors = get_user_preset_sectors_from_db(
-                    st.session_state.user_id, 
-                    st.session_state.get("access_token")
-                )
-                st.success("已恢复默认热点板块")
-                st.rerun()
+                    if preset_sectors:
+                        st.rerun()
+                if not preset_sectors:
+                    # 本地兜底展示，绝不写库、绝不 rerun
+                    preset_sectors = [{"sector_name": s, "sector_code": s} for s in default_sectors]
             
             # 从缓存读取板块热度数据（不再实时调用 Tushare）
             user_hot_sectors = get_user_hot_sectors_from_db(
