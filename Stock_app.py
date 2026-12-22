@@ -601,24 +601,20 @@ class TushareHttpClient:
     def pro_bar(self, **kw):         return self._call("pro_bar", kw)
 
 
-def init_tushare():
-    """初始化Tushare连接：HTTP 直连优先（云端更稳），失败再降级到官方SDK"""
-    global TUSHARE_AVAILABLE, TUSHARE_PRO
-
-    if not TUSHARE_TOKEN:
-        print("❌ Tushare Token未配置")
-        return
+@st.cache_resource(show_spinner=False)
+def _init_tushare_cached(token):
+    """进程级缓存 Tushare 客户端与探测结果，避免每次 rerun 重复发 HTTP 探测请求"""
+    if not token:
+        return None, False
 
     # 方案A（优先）：纯 HTTP 直连。实测云端 SDK 常因 import/初始化异常
     # 导致 TUSHARE_AVAILABLE 一直为 False，而 REST API 本身稳定可用。
-    # 且 HTTP 直连不依赖 SDK 版本，避免云端依赖安装问题。
     try:
-        TUSHARE_PRO = TushareHttpClient(TUSHARE_TOKEN)
-        probe = TUSHARE_PRO.daily(ts_code="600519.SH", fields="ts_code,trade_date,close")
-        TUSHARE_AVAILABLE = not probe.empty
-        if TUSHARE_AVAILABLE:
+        client = TushareHttpClient(token)
+        probe = client.daily(ts_code="600519.SH", fields="ts_code,trade_date,close")
+        if probe is not None and not probe.empty:
             print("✅ Tushare HTTP 直连初始化成功")
-            return
+            return client, True
         print("⚠️ HTTP 直连探测无数据，尝试官方SDK")
     except Exception as e:
         print(f"⚠️ HTTP 直连初始化异常({e})，尝试官方SDK")
@@ -626,14 +622,19 @@ def init_tushare():
     # 方案B（降级）：官方 SDK
     try:
         import tushare as ts
-        ts.set_token(TUSHARE_TOKEN)
-        TUSHARE_PRO = ts.pro_api()
-        TUSHARE_AVAILABLE = True
+        ts.set_token(token)
+        client = ts.pro_api()
         print("✅ Tushare 官方SDK 初始化成功")
-        print(f"   当前积分: {TUSHARE_INTEGRAL}分")
+        return client, True
     except Exception as e:
         print(f"❌ Tushare 初始化全部失败: {e}")
-        TUSHARE_AVAILABLE = False
+        return None, False
+
+
+def init_tushare():
+    """初始化Tushare连接（HTTP 直连优先，进程级缓存，每次 rerun 不再重复探测）"""
+    global TUSHARE_AVAILABLE, TUSHARE_PRO
+    TUSHARE_PRO, TUSHARE_AVAILABLE = _init_tushare_cached(TUSHARE_TOKEN)
 
 
 # ==================== 股票名称缓存（从Supabase读取） ====================
