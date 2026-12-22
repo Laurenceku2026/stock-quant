@@ -36,6 +36,21 @@ WAKE_RE = re.compile(
 )
 
 
+def _try_click_wake_gate(page):
+    for sel in (
+        page.get_by_role("button", name=WAKE_RE),
+        page.locator("button", has_text=WAKE_RE),
+        page.get_by_text(WAKE_RE),
+    ):
+        try:
+            if sel.count() > 0 and sel.first.is_visible(timeout=800):
+                sel.first.click(timeout=5000)
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def wake_one(context, url):
     name = url.split("//", 1)[1].rstrip("/")
     ws_urls = []
@@ -45,28 +60,28 @@ def wake_one(context, url):
     status, detail = "WARN", "no websocket (container not started)"
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
-        deadline = time.time() + 45
-        while time.time() < deadline:
-            if any("/_stcore/stream" in u for u in ws_urls):
-                status = "OK"
-                detail = ("clicked wake gate, " if clicked else "") + "ws connected"
+        # 最多两轮：冷启动特别慢时，点过休眠门后 reload 再等一轮
+        for attempt in range(2):
+            deadline = time.time() + (45 if attempt == 0 else 40)
+            while time.time() < deadline:
+                if any("/_stcore/stream" in u for u in ws_urls):
+                    status = "OK"
+                    detail = ("clicked wake gate, " if clicked else "") + "ws connected"
+                    break
+                if not clicked:
+                    if _try_click_wake_gate(page):
+                        clicked = True
+                        detail = "clicked wake gate, waiting ws"
+                        page.wait_for_timeout(1200)
+                page.wait_for_timeout(500)
+            if status == "OK":
                 break
-            if not clicked:
-                for sel in (
-                    page.get_by_role("button", name=WAKE_RE),
-                    page.locator("button", has_text=WAKE_RE),
-                    page.get_by_text(WAKE_RE),
-                ):
-                    try:
-                        if sel.count() > 0 and sel.first.is_visible(timeout=800):
-                            sel.first.click(timeout=5000)
-                            clicked = True
-                            detail = "clicked wake gate, waiting ws"
-                            page.wait_for_timeout(1200)
-                            break
-                    except Exception:
-                        pass
-            page.wait_for_timeout(500)
+            # 第一轮未连上 WebSocket：reload 后再尝试一次（应对冷启动超时）
+            if attempt == 0:
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=60000)
+                except Exception:
+                    pass
     except Exception as e:
         status, detail = "ERR", str(e).splitlines()[0][:120]
     finally:
