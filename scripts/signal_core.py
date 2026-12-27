@@ -420,7 +420,11 @@ def send_wechat(sendkey, title, desp, logger=None):
         with urllib.request.urlopen(req, timeout=20) as resp:
             res = json.load(resp)
         ok = res.get("code") == 0
-        msg = str(res.get("message") or res.get("data") or "")[:80]
+        data = res.get("data") if isinstance(res.get("data"), dict) else {}
+        if ok:
+            msg = f"已送达 Server酱通道 {data.get('channel', '?')}（pushid {data.get('pushid', '?')}）；若微信未显示，请检查「方糖 Connect」服务号关注/免打扰/置顶"
+        else:
+            msg = str(res.get("message") or data.get("error") or data or "")[:120]
         if logger:
             logger(f"微信推送{'成功' if ok else '失败'}: {msg}")
         return ok, msg
