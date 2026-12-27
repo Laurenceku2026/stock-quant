@@ -5392,6 +5392,7 @@ def run_user_screener(
     include_ma=True,
     resonance_min=0,
     check_reduction=True,
+    use_futu_live=True,
 ):
     """执行用户自定义选股，返回 (results, stats)"""
     core = _load_signal_core()
@@ -5422,6 +5423,39 @@ def run_user_screener(
         resonance_min=resonance_min,
         resonance_sectors=resonance_sectors,
     )
+    futu_live_count = 0
+    if use_futu_live:
+        # 双源融合：从 Supabase 读取 ECS 富途实时热点 TOP15 + 实时龙头，无需 App 直连 ECS
+        try:
+            for sec in get_futu_live_hot():
+                sname = str(sec.get("sector_name") or "")
+                if not sname:
+                    continue
+                for m in (sec.get("top_members") or []):
+                    code = m.get("code")
+                    if not code:
+                        continue
+                    if not (include_hot_sectors or include_leaders):
+                        continue
+                    e = pool.setdefault(code, {
+                        "name": m.get("name") or code, "hot_sectors": set(),
+                        "is_ma": False, "is_leader": False,
+                    })
+                    e["hot_sectors"].add(sname)
+                    if code == sec.get("leader_code") and include_leaders:
+                        e["is_leader"] = True
+                    futu_live_count += 1
+                if include_leaders and sec.get("leader_code"):
+                    lc = sec["leader_code"]
+                    e = pool.setdefault(lc, {
+                        "name": sec.get("leader_name") or lc, "hot_sectors": set(),
+                        "is_ma": False, "is_leader": True,
+                    })
+                    e["is_leader"] = True
+                    e["hot_sectors"].add(sname)
+        except Exception as e:
+            print(f"融合富途实时热点失败（降级为 Tushare 日线热点）: {e}")
+
     if not pool:
         return [], {"error": "候选池为空，请检查 Tushare 数据或放宽参数"}
 
@@ -5445,14 +5479,15 @@ def run_user_screener(
         "pool": len(pool),
         "reduction": len(reduction_codes),
         "resonance_sectors": len(resonance_sectors) if resonance_sectors else 0,
+        "futu_live": futu_live_count,
     }
     return results, stats
 
 
 def render_user_screener():
-    """用户选股：5条件参数可输入，预设每日提醒默认值；支持热点板块/龙头股/短中长共振"""
+    """用户选股：5条件参数可输入，预设每日提醒默认值；支持富途实时热点+龙头与短中长共振"""
     st.markdown("#### 🎯 用户选股（5条件自定义筛选）")
-    st.caption("预设为每日微信提醒的 5 个条件，可自由调整参数；筛选结果与每日自动提醒共用同一套逻辑")
+    st.caption("预设为每日微信提醒的 5 个条件，可自由调整参数；已融合富途实时热点 TOP15 与实时龙头股（双源）")
 
     with st.expander("⚙️ 选股参数（点击展开/收起）", expanded=True):
         c1, c2, c3 = st.columns(3)
@@ -5520,7 +5555,8 @@ def render_user_screener():
     results = st.session_state.get("scr_results") or []
     if stats:
         st.caption(
-            f"📅 信号交易日 {stats.get('buy_date','-')} | 候选池 {stats.get('pool',0)} 只 | "
+            f"📅 信号交易日 {stats.get('buy_date','-')} | 候选池 {stats.get('pool',0)} 只"
+            f"（富途实时热点融合 {stats.get('futu_live',0)} 条） | "
             f"排除减持 {stats.get('reduction',0)} 只 | 全部条件满足 {len(results)} 只"
         )
     if not results:
@@ -5741,9 +5777,10 @@ def _sim_reset_account(user_id, start_cash):
 
 
 def render_live_sim():
-    """实时监控子 Tab：ECS 常驻引擎盘中每 30 秒扫描，满足条件自动买卖"""
+    """实时监控子 Tab：ECS 常驻引擎盘中每 30 秒共享扫描，满足条件自动买卖"""
     st.markdown("#### 🟢 实时模拟盘（ECS 自动买卖）")
-    st.caption("盘中每 30 秒用富途实时价计算 5 条件，满足即模拟买入；持仓触发止损/止盈/到期即自动卖出。关掉网页后仍继续运行。")
+    st.caption("富途实时热点+实时龙头与 Tushare 日线双源融合；ECS 每 30 秒共享一次行情与信号、批量执行多用户账户，满足 5 条件即模拟买入，持仓触发止损/止盈/到期即自动卖出。关掉网页后仍继续运行。")
+    render_futu_live_hot_panel(compact=True)
 
     if not st.session_state.get("authenticated"):
         st.info("请登录后配置并查看你的实时模拟账户。")
@@ -6126,6 +6163,55 @@ def render_wechat_push_settings():
                     st.error(f"推送失败：{msg}")
 
 
+@st.cache_data(ttl=60)
+def get_futu_live_hot():
+    """读取 ECS 富途实时引擎写入的「实时热点板块 TOP15 + 实时龙头股」（60秒缓存）"""
+    try:
+        rows = _sim_sb_get("live_hot_sectors?order=rank_no.asc&limit=15")
+        return rows if isinstance(rows, list) else []
+    except Exception:
+        return []
+
+
+def render_futu_live_hot_panel(compact=False):
+    """展示富途 OpenD 实时热点板块 TOP15 + 板块内实时龙头股"""
+    rows = get_futu_live_hot()
+    if not rows:
+        if not compact:
+            st.info("⚡ 富途实时热点暂未就绪（ECS 引擎交易时段每 60 秒刷新一次）；下方仍有 Tushare 日线热点可参考。")
+        return
+    updated = str(rows[0].get("updated_at") or "")[11:19] or "--:--:--"
+    if compact:
+        top3 = " ｜ ".join(
+            f"{r.get('sector_name', '')} {float(r.get('pct_change') or 0):+.2f}% → "
+            f"{r.get('leader_name') or '--'}({float(r.get('leader_pct') or 0):+.2f}%)"
+            for r in rows[:3]
+        )
+        st.caption(f"⚡ 富途实时热点（{updated}）：{top3}")
+        return
+
+    c_title, c_src = st.columns([6, 4], vertical_alignment="center")
+    with c_title:
+        st.markdown("#### ⚡ 富途实时热点 TOP15 + 实时龙头股")
+    with c_src:
+        st.caption(f"数据源：富途 OpenD 实时 · 更新 {updated} · 盘中每 60 秒刷新")
+    st.caption("板块涨幅由富途板块指数实时计算；实时龙头=板块成分股中涨幅与成交额综合分最高，已剔除伪概念")
+    df = pd.DataFrame([
+        {
+            "排名": r.get("rank_no"),
+            "板块": r.get("sector_name"),
+            "板块涨幅%": round(float(r.get("pct_change") or 0), 2),
+            "成交额(亿)": round(float(r.get("turnover") or 0) / 1e8, 1),
+            "实时龙头": r.get("leader_name") or "--",
+            "龙头代码": r.get("leader_code") or "--",
+            "龙头涨幅%": round(float(r.get("leader_pct") or 0), 2),
+            "龙头现价": round(float(r.get("leader_price") or 0), 2),
+        }
+        for r in rows
+    ])
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+
 def render_finance_news():
     """十大重点财经新闻 Tab"""
     st.markdown("#### 📰 十大重点财经新闻")
@@ -6289,6 +6375,9 @@ def render_market_brief():
 
         st.caption(f"📝 {indicators['summary_text']}")
         st.markdown("---")
+
+    # ==================== 富途实时热点 + 实时龙头（ECS 富途引擎） ====================
+    render_futu_live_hot_panel()
 
     # ==================== 热点板块管理（双Tab） ====================
     # ==================== 热点板块管理（双Tab） ====================

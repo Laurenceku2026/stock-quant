@@ -19,7 +19,7 @@ HOST = "115.29.227.169"
 USER = "root"
 REMOTE_DIR = "/opt/ashare-live-sim"
 VENV_PY = "/opt/hsi-options-dashboard/.venv/bin/python"
-FILES = ["signal_core.py", "sim_trader.py", "live_sim_engine.py"]
+FILES = ["signal_core.py", "futu_hot.py", "sim_trader.py", "live_sim_engine.py"]
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

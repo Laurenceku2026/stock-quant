@@ -326,25 +326,30 @@ def macd_hist_series(closes):
     return [2 * (a - b) for a, b in zip(dif, dea)]
 
 
-def kdj_j_series(bars, n=9):
-    """KDJ(9,3,3) 的 J 值序列"""
-    if len(bars) < n:
+def kdj_j_arr(highs, lows, closes, n=9):
+    """KDJ(9,3,3) 的 J 值序列（紧凑数组版，与 kdj_j_series 等价）"""
+    if len(closes) < n:
         return []
     k, d = 50.0, 50.0
     out = []
-    for i in range(len(bars)):
-        lo = min(b["low"] for b in bars[max(0, i - n + 1): i + 1])
-        hi = max(b["high"] for b in bars[max(0, i - n + 1): i + 1])
-        rsv = 50.0 if hi == lo else (bars[i]["close"] - lo) / (hi - lo) * 100
+    for i in range(len(closes)):
+        lo = min(lows[max(0, i - n + 1): i + 1])
+        hi = max(highs[max(0, i - n + 1): i + 1])
+        rsv = 50.0 if hi == lo else (closes[i] - lo) / (hi - lo) * 100
         k = (2 * k + rsv) / 3
         d = (2 * d + k) / 3
         out.append(3 * k - 2 * d)
     return out
 
 
-def condition1_ma(bars, year_ma=YEAR_MA, half_ma=HALF_YEAR_MA, breakout_near_pct=BREAKOUT_NEAR_PCT):
-    """条件1：面临突破 / 站上年线 / 有效站上半年线"""
-    closes = [b["close"] for b in bars]
+def kdj_j_series(bars, n=9):
+    """KDJ(9,3,3) 的 J 值序列"""
+    return kdj_j_arr([b["high"] for b in bars], [b["low"] for b in bars],
+                     [b["close"] for b in bars], n)
+
+
+def condition1_ma_arr(closes, year_ma=YEAR_MA, half_ma=HALF_YEAR_MA, breakout_near_pct=BREAKOUT_NEAR_PCT):
+    """条件1：面临突破 / 站上年线 / 有效站上半年线（紧凑数组版）"""
     if len(closes) < year_ma:
         return False, ""
     c, prev = closes[-1], closes[-2]
@@ -360,6 +365,11 @@ def condition1_ma(bars, year_ma=YEAR_MA, half_ma=HALF_YEAR_MA, breakout_near_pct
     if c <= ma_h and (ma_h - c) / ma_h <= breakout_near_pct and c >= prev:
         return True, f"面临突破半年线(MA{half_ma}={ma_h:.2f})"
     return False, ""
+
+
+def condition1_ma(bars, year_ma=YEAR_MA, half_ma=HALF_YEAR_MA, breakout_near_pct=BREAKOUT_NEAR_PCT):
+    """条件1：面临突破 / 站上年线 / 有效站上半年线"""
+    return condition1_ma_arr([b["close"] for b in bars], year_ma, half_ma, breakout_near_pct)
 
 
 def condition3_macd(closes, min_streak=MIN_MACD_STREAK):
@@ -380,12 +390,18 @@ def condition3_macd(closes, min_streak=MIN_MACD_STREAK):
     return False, 0
 
 
-def condition4_kdj(bars, j_threshold=KDJ_J_THRESHOLD):
-    """条件4：KDJ 的 J < j_threshold"""
-    js = kdj_j_series(bars)
+def condition4_kdj_arr(highs, lows, closes, j_threshold=KDJ_J_THRESHOLD, n=9):
+    """条件4：KDJ 的 J < j_threshold（紧凑数组版）"""
+    js = kdj_j_arr(highs, lows, closes, n)
     if not js:
         return False, None
     return js[-1] < j_threshold, js[-1]
+
+
+def condition4_kdj(bars, j_threshold=KDJ_J_THRESHOLD):
+    """条件4：KDJ 的 J < j_threshold"""
+    return condition4_kdj_arr([b["high"] for b in bars], [b["low"] for b in bars],
+                              [b["close"] for b in bars], j_threshold)
 
 
 def screen(
@@ -435,6 +451,63 @@ def screen(
         })
     results.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
     return results
+
+
+def screen_compact(hist_compact, pool, reduction_codes, *,
+                   year_ma=YEAR_MA, half_ma=HALF_YEAR_MA,
+                   breakout_near_pct=BREAKOUT_NEAR_PCT,
+                   min_streak=MIN_MACD_STREAK, j_threshold=KDJ_J_THRESHOLD,
+                   check_reduction=True):
+    """
+    紧凑历史缓存版 5 条件筛选（与 screen 等价，供 ECS 引擎每日预筛与盘中复用）。
+    hist_compact: {"dates": [...], "bars": {code: array/list, 每根5个float: o,h,l,c,v}}
+    """
+    dates = hist_compact.get("dates") or []
+    bars_all = hist_compact.get("bars") or {}
+    last_date = dates[-1] if dates else ""
+    red_set = set(reduction_codes) if check_reduction else set()
+    results = []
+    for code, info in pool.items():
+        if code in red_set:
+            continue
+        arr = bars_all.get(code)
+        if not arr:
+            continue
+        n = len(arr) // 5
+        if last_date >= today_str_compact():
+            n -= 1
+        if n < year_ma:
+            continue
+        highs = list(arr[1:5 * n:5])
+        lows = list(arr[2:5 * n:5])
+        closes = list(arr[3:5 * n:5])
+        ok1, ma_desc = condition1_ma_arr(closes, year_ma, half_ma, breakout_near_pct)
+        if not ok1:
+            continue
+        ok3, streak = condition3_macd(closes, min_streak)
+        if not ok3:
+            continue
+        js = kdj_j_arr(highs, lows, closes, 9)
+        if not js or js[-1] >= j_threshold:
+            continue
+        source = []
+        if info.get("hot_sectors"):
+            source.append("热点:" + "/".join(sorted(info["hot_sectors"])[:2]))
+        if info.get("is_ma"):
+            source.append("并购题材")
+        if info.get("is_leader"):
+            source.append("龙头股")
+        results.append({
+            "code": code, "name": info.get("name") or code.split(".")[0],
+            "close": closes[-1], "ma_desc": ma_desc,
+            "macd_streak": streak, "j": js[-1], "source": " · ".join(source),
+        })
+    results.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
+    return results
+
+
+def today_str_compact():
+    return datetime.now(BEIJING_TZ).strftime("%Y%m%d")
 
 
 def send_wechat(sendkey, title, desp, logger=None):

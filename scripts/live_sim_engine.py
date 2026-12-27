@@ -1,13 +1,18 @@
 #!/usr/bin/env python
 """
-ECS 常驻实时模拟盘引擎（A股）
+ECS 常驻实时模拟盘引擎（A股 · 富途实时热点 + 实时龙头 · 多用户共享架构）
 
 架构：
-  - 富途 OpenD(127.0.0.1:11111) 提供 A 股盘中实时快照（每 30 秒）
-  - Tushare HTTP 提供热点板块候选池、历史日线与减持公告（每日开盘前刷新并缓存）
+  - 富途 OpenD(127.0.0.1:11111) 提供板块指数与个股实时快照
+      · 稳定订阅池（正股额度 300，退订需满 60 秒）：约 140 个活跃板块指数 + 约 150 只个股
+      · 板块指数实时涨幅 TOP15 = 富途实时热点板块
+      · 热点板块成分股实时涨幅/成交额综合分最高 = 富途实时龙头股
+      · 实时热点/龙头写入 Supabase live_hot_sectors，供 Streamlit App 展示与选股融合
+  - Tushare HTTP 提供全市场历史日线（紧凑 gzip 缓存）、近 3 日热点成分、并购题材、减持公告
+      · 双源融合：Tushare 日线预筛观察池 + 富途实时龙头/热点成分，盘中用富途实时价拼当日 bar 算 5 条件
   - Supabase 保存各用户账户/持仓/成交/净值；service_role 绕过 RLS
-  - 盘中实时把「历史日线 + 当日实时价」拼成当日 bar，计算 5 条件，
-    满足即模拟买入；持仓触及止损/止盈/到期即模拟卖出（T+1）
+  - 多用户共享一次行情、按参数签名去重信号、批量读持仓与批量写回：
+      REST 请求数 O(1)，与用户数无关，不再每用户重复拉行情和重复计算
 
 运行：
   FUTU_HOST=127.0.0.1 FUTU_PORT=11111 \
@@ -15,6 +20,8 @@ ECS 常驻实时模拟盘引擎（A股）
   python scripts/live_sim_engine.py
 """
 
+import array
+import gzip
 import json
 import os
 import sys
@@ -26,16 +33,22 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import signal_core as core
-import sim_trader
+import futu_hot as fh
 
 BEIJING_TZ = timezone(timedelta(hours=8))
 CACHE_DIR = os.environ.get("SIM_CACHE_DIR", "/opt/ashare-live-sim/cache")
 SCAN_INTERVAL = int(os.environ.get("SIM_SCAN_INTERVAL", "30"))
 BUY_SCAN_INTERVAL = int(os.environ.get("SIM_BUY_SCAN_INTERVAL", "300"))
+HOT_REFRESH_INTERVAL = int(os.environ.get("SIM_HOT_REFRESH_INTERVAL", "60"))
+HOT_REFRESH_IDLE_INTERVAL = int(os.environ.get("SIM_HOT_REFRESH_IDLE_INTERVAL", "300"))
+PLATE_TARGETS = int(os.environ.get("SIM_PLATE_TARGETS", "140"))
+STOCK_TARGETS = int(os.environ.get("SIM_STOCK_TARGETS", "150"))
 SUPABASE_URL = (os.environ.get("SUPABASE_URL") or os.environ.get("SUPABASE_STOCK_URL") or "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_SECRET_KEY") or os.environ.get("SUPABASE_STOCK_SECRET_KEY") or ""
 FUTU_HOST = os.environ.get("FUTU_HOST", "127.0.0.1")
 FUTU_PORT = int(os.environ.get("FUTU_PORT", "11111"))
+
+CLIENT = fh.FutuQuoteClient(host=FUTU_HOST, port=FUTU_PORT, sub_limit=290)
 
 
 def log(msg):
@@ -54,21 +67,16 @@ def is_trading_now():
     return (570 <= m <= 690) or (780 <= m <= 900)
 
 
-def to_futu(code):
-    num, ex = str(code).split(".")
-    return f"{ex}.{num}"
-
-
-def to_tushare(code):
-    ex, num = str(code).split(".")
-    return f"{num}.{ex}"
-
-
 # ==================== Supabase REST ====================
 
-def sb_request(method, path, data=None, prefer=None):
+REST_CALLS = 0
+
+
+def sb_request(method, path, data=None, prefer=None, timeout=20):
+    global REST_CALLS
     if not SUPABASE_URL or not SUPABASE_KEY:
         raise RuntimeError("缺少 SUPABASE_URL / SUPABASE_SECRET_KEY")
+    REST_CALLS += 1
     url = f"{SUPABASE_URL}/rest/v1/{path}"
     headers = {
         "apikey": SUPABASE_KEY,
@@ -81,7 +89,7 @@ def sb_request(method, path, data=None, prefer=None):
     body = json.dumps(data).encode("utf-8") if data is not None else None
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw.strip() else None
     except urllib.error.HTTPError as e:
@@ -93,13 +101,19 @@ def sb_get(path):
     return sb_request("GET", path) or []
 
 
-def sb_upsert(table, data, on_conflict):
-    return sb_request("POST", f"{table}?on_conflict={on_conflict}", data,
-                      prefer="resolution=merge-duplicates,return=representation")
+def sb_upsert(table, data, on_conflict, batch=300):
+    if not data:
+        return
+    for i in range(0, len(data), batch):
+        sb_request("POST", f"{table}?on_conflict={on_conflict}", data[i:i + batch],
+                   prefer="resolution=merge-duplicates,return=representation")
 
 
-def sb_insert(table, data):
-    return sb_request("POST", table, data, prefer="return=representation")
+def sb_insert(table, data, batch=300):
+    if not data:
+        return
+    for i in range(0, len(data), batch):
+        sb_request("POST", table, data[i:i + batch], prefer="return=representation")
 
 
 # ==================== 本地缓存 ====================
@@ -125,105 +139,76 @@ def load_cache(name, max_age_sec=86400):
 def save_cache(name, obj):
     p = _cache_path(name)
     tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open(p, "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False)
     os.replace(tmp, p)
 
 
-# ==================== 富途实时行情 ====================
-
-_FUTU_CTX = None
-_SUBSCRIBED = set()
-
-
-def futu_context():
-    global _FUTU_CTX
-    if _FUTU_CTX is not None:
-        return _FUTU_CTX
-    from futu import OpenQuoteContext
-    _FUTU_CTX = OpenQuoteContext(host=FUTU_HOST, port=FUTU_PORT)
-    log(f"已连接富途 OpenD {FUTU_HOST}:{FUTU_PORT}")
-    return _FUTU_CTX
-
-
-def futu_close():
-    global _FUTU_CTX, _SUBSCRIBED
-    if _FUTU_CTX is not None:
-        try:
-            _FUTU_CTX.close()
-        except Exception:
-            pass
-    _FUTU_CTX = None
-    _SUBSCRIBED = set()
-
-
-def get_futu_quotes(tushare_codes):
-    """返回 {ts_code: {open,high,low,close,prev_close,vol}}，分批订阅/取价，失败返回空 dict"""
-    codes = sorted(set(to_futu(c) for c in tushare_codes if c and "." in str(c)))
-    if not codes:
-        return {}
-    batch_size = 100
+def load_hist_compact():
+    """加载紧凑历史日线 {day, last_trade_day, dates, bars:{ts_code: array('d')}}"""
+    p = _cache_path("hist_all.json.gz")
+    if not os.path.exists(p):
+        return None
     try:
-        from futu import RET_OK, SubType
-        ctx = futu_context()
-        new_codes = sorted(set(codes) - _SUBSCRIBED)
-        for i in range(0, len(new_codes), batch_size):
-            batch = new_codes[i:i + batch_size]
-            ret, msg = ctx.subscribe(batch, [SubType.QUOTE], subscribe_push=False)
-            if ret != RET_OK:
-                log(f"⚠️ 富途订阅失败({len(batch)}只): {str(msg)[:120]}")
-                return {}
-            _SUBSCRIBED.update(batch)
-        if new_codes:
-            time.sleep(0.8)  # 富途订阅异步生效，稍等再取快照
-        out = {}
-        for i in range(0, len(codes), batch_size):
-            batch = codes[i:i + batch_size]
-            ret, df = ctx.get_stock_quote(batch)
-            if ret != RET_OK or df is None or len(df) == 0:
-                continue
-            records = df.to_dict("records") if hasattr(df, "to_dict") else df
-            for r in records:
-                code = r.get("code")
-                if not code:
-                    continue
-                try:
-                    last = float(r.get("last_price") or 0)
-                    if last <= 0:
-                        continue
-                    out[to_tushare(code)] = {
-                        "open": float(r.get("open_price") or last),
-                        "high": float(r.get("high_price") or last),
-                        "low": float(r.get("low_price") or last),
-                        "close": last,
-                        "prev_close": float(r.get("prev_close_price") or last),
-                        "vol": float(r.get("volume") or 0),
-                    }
-                except (TypeError, ValueError):
-                    continue
-        return out
+        with gzip.open(p, "rt", encoding="utf-8") as f:
+            data = json.load(f)
+        bars = {c: array.array("d", arr) for c, arr in (data.get("bars") or {}).items()}
+        return {
+            "day": data.get("day"),
+            "last_trade_day": data.get("last_trade_day"),
+            "dates": data.get("dates") or [],
+            "bars": bars,
+        }
     except Exception as e:
-        log(f"⚠️ 富途实时行情异常（将重连）: {str(e)[:120]}")
-        futu_close()
-        return {}
+        log(f"⚠️ 加载历史缓存失败: {str(e)[:100]}")
+        return None
 
 
-def probe_futu_a_share():
-    """启动时自检：确认富途 OpenD 已开通 A 股行情权限"""
-    q = get_futu_quotes(["600519.SH"])
-    ok = "600519.SH" in q
-    log(f"富途 A 股实时行情自检: {'✅ 正常 ' + str(q['600519.SH']['close']) if ok else '❌ 不可用（请确认 OpenD 已开通沪深行情）'}")
-    return ok
+def save_hist_compact(data):
+    p = _cache_path("hist_all.json.gz")
+    tmp = p + ".tmp"
+    obj = {
+        "day": data["day"],
+        "last_trade_day": data["last_trade_day"],
+        "dates": data["dates"],
+        "bars": {c: list(arr) for c, arr in data["bars"].items()},
+    }
+    with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=6) as f:
+        json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, p)
 
 
-# ==================== 每日候选池与历史日线 ====================
+# ==================== 每日数据刷新（双源：Tushare 历史 + 富途板块） ====================
 
-def refresh_daily_data(force=False):
-    """每日刷新候选池、历史日线、减持集合；失败保留上一份缓存"""
+def _extract_ohlc(hist_compact, code, today):
+    """返回 (highs, lows, closes) 截至上一交易日；不足 250 根返回 None"""
+    arr = hist_compact["bars"].get(code)
+    if not arr:
+        return None
+    dates = hist_compact["dates"]
+    n = len(arr) // 5
+    if dates and dates[-1] >= today:
+        n -= 1
+    if n < 250:
+        return None
+    highs = list(arr[1:5 * n:5])
+    lows = list(arr[2:5 * n:5])
+    closes = list(arr[3:5 * n:5])
+    return highs, lows, closes
+
+
+def refresh_daily_data(force=False, hist_compact=None):
+    """
+    每日一次：
+      - Tushare 交易日历 / 近 3 日热点候选池 / 265 日全市场日线（紧凑缓存）/ 减持集合
+      - 富途板块清单 + 活跃板块订阅目标
+      - 用历史日线预筛观察池（供富途实时价最终确认）
+    失败保留上一份缓存，不中断引擎。
+    """
     day = today_str()
-    cache = load_cache("pool_hist.json")
-    if not force and cache and cache.get("day") == day:
-        return cache
+    old = load_cache("daily_meta.json")
+    if not force and old and old.get("day") == day and hist_compact is not None:
+        return old
 
     core.set_token(os.environ.get("TUSHARE_TOKEN", ""))
     cal = core.tushare_call(
@@ -235,29 +220,230 @@ def refresh_daily_data(force=False):
     trade_days = sorted({r["cal_date"] for r in cal if r.get("cal_date")})
     if len(trade_days) < 260:
         log("⚠️ 交易日数据不足，保留旧缓存")
-        return cache or {}
+        return old or {}
 
+    # 1) Tushare 近 3 日热点成分 + 领涨股 + 并购题材
     pool = core.build_candidate_pool(trade_days, topn=15, max_members=30, lookback_days=3)
-    hist = core.fetch_history(trade_days, pool, 265)
+    # 2) 近 20 日活跃板块名称（用于给富途板块指数订阅目标排序）
+    hot_names = set()
+    try:
+        recent_idx = core.tushare_call(
+            "dc_index", {"trade_date": trade_days[-1], "idx_type": "概念板块"},
+            "name,pct_change,turnover",
+        )
+        hot_names = {r["name"] for r in recent_idx if r.get("name") and not core.is_pseudo_concept(r["name"])}
+    except Exception:
+        pass
+
+    # 3) 全市场 265 日历史日线（紧凑 array('d')，按交易日历前向填充停牌日）
+    dates = trade_days[-265:]
+    date_idx = {d: i for i, d in enumerate(dates)}
+    by_code = {}
+    fields = "ts_code,trade_date,open,high,low,close,vol"
+
+    def _one_day(d):
+        return d, core.tushare_call("daily", {"trade_date": d}, fields)
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        for d, rows in ex.map(_one_day, dates):
+            i = date_idx[d]
+            for r in rows:
+                c = r.get("ts_code")
+                try:
+                    close = float(r.get("close") or 0)
+                    if close <= 0:
+                        continue
+                    bar = (float(r.get("open") or close), float(r.get("high") or close),
+                           float(r.get("low") or close), close, float(r.get("vol") or 0))
+                except (TypeError, ValueError):
+                    continue
+                by_code.setdefault(c, {})[i] = bar
+
+    bars = {}
+    n_days = len(dates)
+    for c, daymap in by_code.items():
+        first_i = min(daymap)
+        first_bar = daymap[first_i]
+        arr = array.array("d", [0.0]) * (n_days * 5)
+        last = first_bar
+        for i in range(n_days):
+            bar = daymap.get(i)
+            if bar is not None:
+                last = bar
+            elif i < first_i:
+                bar = first_bar  # 上市前用首日价格占位，避免 0 值污染 KDJ
+            arr[5 * i:5 * i + 5] = array.array("d", bar)
+        bars[c] = arr
+
+    compact = {"day": day, "last_trade_day": trade_days[-1], "dates": dates, "bars": bars}
+    save_hist_compact(compact)
     reduction = sorted(core.get_reduction_codes(trade_days[-1], lookback_days=180))
-    # 只保留有足够历史长度的股票，减小缓存体积
-    hist = {c: bars for c, bars in hist.items() if len(bars) >= 250}
-    data = {
+
+    # 4) 富途活跃板块指数订阅目标（富途异常不阻断 Tushare 日线刷新）
+    try:
+        plates = fh.load_plate_list(CLIENT, _cache_path("futu_plates.json"))
+        plate_targets = fh.pick_plate_targets(plates, limit=PLATE_TARGETS, hot_names=hot_names)
+    except Exception as e:
+        log(f"⚠️ 富途板块清单暂不可用: {str(e)[:100]}")
+        plate_targets = (old or {}).get("plate_targets") or []
+
+    # 5) 历史日线预筛观察池（双源融合的 Tushare 侧：仅保留满足 5 条件的股票，
+    #    盘中用富途实时价做最终确认；不足时按 MACD 红柱长度补足）
+    hc = {"dates": dates, "bars": bars}
+    pre = core.screen_compact(hc, pool, set(reduction), check_reduction=True)
+    watchlist = [x["code"] for x in pre]
+    if len(watchlist) < STOCK_TARGETS:
+        extras = []
+        for c in pool:
+            arr = bars.get(c)
+            if not arr or len(arr) < 250 * 5:
+                continue
+            closes = list(arr[3:5 * len(arr) // 5:5])
+            ok3, streak = core.condition3_macd(closes, 2)
+            if ok3:
+                extras.append((streak, c))
+        extras.sort(reverse=True)
+        for _, c in extras:
+            if c not in watchlist:
+                watchlist.append(c)
+            if len(watchlist) >= STOCK_TARGETS * 2:
+                break
+
+    meta = {
         "day": day,
         "last_trade_day": trade_days[-1],
         "trade_days": trade_days[-5:],
+        "reduction": reduction,
         "pool": {c: {"name": v["name"], "is_ma": v["is_ma"], "is_leader": v["is_leader"],
                      "hot_sectors": sorted(v["hot_sectors"])} for c, v in pool.items()},
-        "hist": hist,
-        "reduction": reduction,
+        "plate_targets": plate_targets,
+        "watchlist": watchlist[:STOCK_TARGETS * 2],
+        "hot_sector_names": sorted(hot_names)[:100],
     }
-    save_cache("pool_hist.json", data)
-    log(f"每日数据刷新完成: 候选池 {len(pool)} 只 / 有效日线 {len(hist)} 只 / 减持 {len(reduction)} 只")
-    return data
+    save_cache("daily_meta.json", meta)
+    log(f"每日数据刷新完成: Tushare候选池 {len(pool)} / 全市场日线 {len(bars)} / 减持 {len(reduction)} / "
+        f"预筛观察池 {len(meta['watchlist'])} / 富途活跃板块 {len(plate_targets)}")
+    return meta
 
 
-def _pool_from_cache(daily, params):
-    """按用户参数过滤候选池（热点成分/龙头股/并购题材）"""
+# ==================== 富途实时热点 + 实时龙头 ====================
+
+def futu_ts_to_quote(quotes_futu):
+    return {fh.to_tushare(k): v for k, v in quotes_futu.items()
+            if k.startswith(("SH.", "SZ.", "BJ.")) and not k.split(".")[1].startswith("LIST")}
+
+
+_LAST_STOCK_TARGETS = []
+
+
+def refresh_futu_hot(daily, hist_compact, held_codes, now_ts):
+    """
+    每 60 秒：富途板块指数实时涨幅 TOP15 + 板块内实时龙头股，写入 Supabase live_hot_sectors。
+    返回 (sectors, stock_quotes_futu)。
+    """
+    global _LAST_STOCK_TARGETS
+    plates = fh.load_plate_list(CLIENT, _cache_path("futu_plates.json"))
+    plate_targets = daily.get("plate_targets") or fh.pick_plate_targets(plates, PLATE_TARGETS)
+
+    # 第一步：板块指数 + 上一轮个股订阅池一次性同步（避免先退订个股再重订触发冷却）
+    protected = {fh.to_futu(c) for c in held_codes}
+    initial_targets = list(dict.fromkeys(plate_targets + list(_LAST_STOCK_TARGETS) + list(protected)))
+    CLIENT.sync_subscriptions(initial_targets, protected=protected)
+    plate_quotes = CLIENT.quotes(plate_targets)
+    top = fh.rank_hot_sectors(plate_quotes, plates, topn=15)
+    if not top:
+        log("⚠️ 富途板块指数实时行情暂不可用，沿用上一份热点快照")
+        return load_cache("live_hot_snapshot.json") or [], {}
+
+    # 第二步：TOP15 板块成分股映射（本地缓存 1 天）
+    member_dir = _cache_path("plates")
+    member_map = {}
+    for sec in top:
+        member_map[sec["plate_code"]] = fh.load_plate_members(CLIENT, member_dir, sec["plate_code"])
+
+    # 用最近收盘涨幅预估每板块 top3 作为实时订阅候选（避免占用过多 300 额度）
+    all_members = {}
+    for sec in top:
+        fmembers = member_map.get(sec["plate_code"], {})
+        scored = []
+        for fcode, name in fmembers.items():
+            ts_code = fh.to_tushare(fcode)
+            ohlc = _extract_ohlc(hist_compact, ts_code, today_str()) if hist_compact else None
+            pct = 0.0
+            if ohlc and len(ohlc[2]) >= 2:
+                prev = ohlc[2][-2]
+                if prev > 0:
+                    pct = (ohlc[2][-1] / prev - 1) * 100
+            scored.append((pct, fcode, name))
+        scored.sort(reverse=True)
+        for _, fcode, name in scored[:3]:
+            all_members[fcode] = name
+
+    # 第三步：个股订阅池 = 持仓 + TOP15 龙头候选 + 历史预筛观察池（受 150 只额度限制）
+    stock_targets = list(dict.fromkeys(
+        [fh.to_futu(c) for c in held_codes]
+        + list(all_members.keys())
+        + [fh.to_futu(c) for c in (daily.get("watchlist") or [])]
+    ))
+    budget = max(40, CLIENT.sub_limit - len(plate_targets))
+    stock_targets = stock_targets[:budget]
+    CLIENT.sync_subscriptions(list(dict.fromkeys(plate_targets + stock_targets)),
+                              protected=protected)
+    _LAST_STOCK_TARGETS = stock_targets
+    stock_quotes_futu = CLIENT.quotes(stock_targets)
+    enriched = fh.build_sector_leaders(top, member_map, stock_quotes_futu, per_sector=3)
+
+    now_iso = datetime.now(BEIJING_TZ).isoformat()
+    payload = []
+    for rank, sec in enumerate(enriched, 1):
+        payload.append({
+            "rank_no": rank,
+            "plate_code": sec["plate_code"],
+            "sector_name": sec["sector_name"],
+            "kind": sec.get("kind", "概念"),
+            "pct_change": sec["pct_change"],
+            "turnover": sec["turnover"],
+            "turnover_rate": sec["turnover_rate"],
+            "leader_code": sec["leader_code"],
+            "leader_name": sec["leader_name"],
+            "leader_pct": sec["leader_pct"],
+            "leader_price": sec["leader_price"],
+            "top_members": sec["top_members"],
+            "source": "futu_opend",
+            "updated_at": now_iso,
+        })
+    # 内容指纹去重，避免无变化时每 60 秒重复写库
+    fingerprint = json.dumps([{k: v for k, v in x.items() if k != "updated_at"} for x in payload],
+                             ensure_ascii=False, sort_keys=True)
+    last_fp = load_cache("live_hot_fp.json")
+    if last_fp != fingerprint:
+        try:
+            sb_upsert("live_hot_sectors", payload, "rank_no")
+            save_cache("live_hot_fp.json", fingerprint)
+        except Exception as e:
+            log(f"⚠️ 写入 live_hot_sectors 失败（保留本地快照）: {str(e)[:140]}")
+    save_cache("live_hot_snapshot.json", {"updated_at": now_iso, "sectors": payload})
+    leaders = [f"{x['sector_name']}→{x['leader_name']}({x['leader_pct']:+.2f}%)"
+               for x in payload if x["leader_code"]]
+    log(f"富途实时热点 TOP15 已刷新（订阅 {len(CLIENT.subs)}/{CLIENT.sub_limit}）: " + " | ".join(leaders[:6]))
+    return payload, stock_quotes_futu
+
+
+# ==================== 共享信号计算（按参数签名去重） ====================
+
+def _sig_key(p):
+    return (
+        int(p.get("year_ma", 250)), int(p.get("half_ma", 120)),
+        float(p.get("breakout_pct", 3.0)), int(p.get("min_streak", 3)),
+        float(p.get("j_threshold", 80)), bool(p.get("check_reduction", True)),
+        bool(p.get("include_hot_sectors", True)), bool(p.get("include_leaders", True)),
+        bool(p.get("include_ma", True)),
+    )
+
+
+def build_live_pool(daily, hot_sectors, params):
+    """双源融合候选池：Tushare 日线热点/并购 + 富途实时热点板块成分与实时龙头"""
     raw = daily.get("pool", {})
     out = {}
     for code, info in raw.items():
@@ -277,23 +463,50 @@ def _pool_from_cache(daily, params):
                 "hot_sectors": hot,
                 "is_leader": is_leader,
                 "is_ma": is_ma,
+                "source": "tushare_daily",
             }
+    for sec in (hot_sectors or []):
+        sname = sec.get("sector_name") or ""
+        for m in (sec.get("top_members") or []):
+            code = m.get("code")
+            if not code:
+                continue
+            info = out.setdefault(code, {
+                "name": m.get("name") or code, "hot_sectors": set(),
+                "is_leader": False, "is_ma": False, "source": "futu_live",
+            })
+            info["hot_sectors"].add(sname)
+            if code == sec.get("leader_code"):
+                info["is_leader"] = True
+            info["source"] = "futu_live"
+            if not (params.get("include_hot_sectors", True) or params.get("include_leaders", True)):
+                out.pop(code, None)
+    # 富途实时龙头即使不在 Tushare 池里也强制纳入
+    for sec in (hot_sectors or []):
+        code = sec.get("leader_code")
+        if code and params.get("include_leaders", True):
+            info = out.setdefault(code, {
+                "name": sec.get("leader_name") or code, "hot_sectors": set(),
+                "is_leader": True, "is_ma": False, "source": "futu_live",
+            })
+            info["is_leader"] = True
+            info["hot_sectors"].add(sec.get("sector_name") or "")
     return out
 
 
-def _screen_live(daily, pool, reduction, quotes, params, today):
-    """用「历史截至上一交易日 + 今日实时 bar」实时计算 5 条件"""
+def screen_live_compact(daily, pool, reduction, quotes, params, today):
+    """用「历史截至上一交易日 + 富途今日实时 bar」计算 5 条件（仅处理有实时报价的股票）"""
+    hist = daily.get("hist_compact")
+    if not hist:
+        return []
+    year_ma = int(params.get("year_ma", 250))
     sp = {
-        "year_ma": int(params.get("year_ma", 250)),
         "half_ma": int(params.get("half_ma", 120)),
         "breakout_near_pct": float(params.get("breakout_pct", 3.0)) / 100.0,
         "min_streak": int(params.get("min_streak", 3)),
         "j_threshold": float(params.get("j_threshold", 80)),
-        "check_reduction": bool(params.get("check_reduction", True)),
     }
-    year_ma = sp["year_ma"]
-    red_set = set(reduction) if sp["check_reduction"] else set()
-    hist = daily.get("hist", {})
+    red_set = set(reduction) if params.get("check_reduction", True) else set()
     out = []
     for code, info in pool.items():
         if code in red_set:
@@ -301,23 +514,26 @@ def _screen_live(daily, pool, reduction, quotes, params, today):
         q = quotes.get(code)
         if not q:
             continue
-        past = [b for b in hist.get(code, []) if b["date"] < today]
-        if len(past) < year_ma:
+        ohlc = _extract_ohlc(hist, code, today)
+        if not ohlc:
             continue
-        # 今日实时 bar 作为最新一根，盘中动态变化
-        bars = past + [{"date": today, "open": q["open"], "high": q["high"],
-                        "low": q["low"], "close": q["close"], "vol": q["vol"]}]
-        closes = [b["close"] for b in bars]
-        ok1, ma_desc = core.condition1_ma(bars, year_ma, sp["half_ma"], sp["breakout_near_pct"])
+        highs, lows, closes = ohlc
+        highs.append(q["high"])
+        lows.append(q["low"])
+        closes.append(q["close"])
+        ok1, ma_desc = core.condition1_ma_arr(closes, year_ma, sp["half_ma"], sp["breakout_near_pct"])
         if not ok1:
             continue
         ok3, streak = core.condition3_macd(closes, sp["min_streak"])
         if not ok3:
             continue
-        ok4, j_val = core.condition4_kdj(bars, sp["j_threshold"])
-        if not ok4:
+        js = core.condition4_kdj_arr(highs, lows, closes, 9)
+        if not js or js[-1] >= sp["j_threshold"]:
             continue
+        j_val = js[-1]
         src = []
+        if info.get("source") == "futu_live":
+            src.append("富途实时热点")
         if info.get("hot_sectors"):
             src.append("热点:" + "/".join(sorted(info["hot_sectors"])[:2]))
         if info.get("is_ma"):
@@ -333,7 +549,7 @@ def _screen_live(daily, pool, reduction, quotes, params, today):
     return out
 
 
-# ==================== 单用户扫描与模拟成交 ====================
+# ==================== 批量账户执行（内存态，不逐用户写库） ====================
 
 def _fee_buy(amount, p):
     return max(amount * float(p.get("commission_rate", 0.00025)), float(p.get("min_commission", 5.0)))
@@ -343,13 +559,14 @@ def _fee_sell(amount, p):
     return _fee_buy(amount, p) + amount * float(p.get("stamp_tax_rate", 0.0005))
 
 
-def scan_account(acc, daily, quotes, today):
-    """扫描单个用户的模拟账户：先处理止损止盈，再按实时信号买入"""
+def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
+    """
+    单个账户的内存态扫描：先止损止盈，再按共享实时信号买入。
+    返回 (events, changes_dict)；不直接访问 Supabase，便于批量提交与异常隔离。
+    """
     user_id = acc["user_id"]
     p = acc.get("params") or {}
     cash = float(acc.get("cash", acc.get("start_cash", 50000)))
-    start_cash = float(acc.get("start_cash", 50000))
-    positions = sb_get(f"sim_positions?user_id=eq.{urllib.parse.quote(user_id)}")
     slippage = float(p.get("slippage_pct", 0.001))
     stop_loss = float(p.get("stop_loss_pct", 0.08))
     take_profit = float(p.get("take_profit_pct", 0.20))
@@ -359,6 +576,9 @@ def scan_account(acc, daily, quotes, today):
     max_new = max(1, int(p.get("max_new_per_day", 2)))
     t_plus_1 = bool(p.get("t_plus_1", True))
     events = []
+    del_positions = []
+    ins_trades = []
+    ups_positions = []
 
     # 1) 持仓退出判断（止损优先 > 止盈 > 到期）
     remain = []
@@ -394,8 +614,8 @@ def scan_account(acc, daily, quotes, today):
         buy_fee = float(pos.get("buy_fee") or 0)
         pnl = (sell_px - buy_price) * shares - fee - buy_fee
         pnl_pct = pnl / (buy_price * shares + buy_fee) * 100
-        sb_request("DELETE", f"sim_positions?user_id=eq.{urllib.parse.quote(user_id)}&ts_code=eq.{urllib.parse.quote(code)}")
-        sb_insert("sim_trades", {
+        del_positions.append((user_id, code))
+        ins_trades.append({
             "user_id": user_id, "sell_date": today, "buy_date": buy_date,
             "ts_code": code, "name": pos.get("name") or code, "shares": shares,
             "buy_price": round(buy_price, 3), "sell_price": round(sell_px, 3),
@@ -405,12 +625,9 @@ def scan_account(acc, daily, quotes, today):
         events.append(f"卖出 {code} {reason} @{sell_px:.2f} 盈亏{pnl:+.2f}")
     positions = remain
 
-    # 2) 实时 5 条件买入（每 BUY_SCAN_INTERVAL 秒一次，避免频繁换手）
+    # 2) 共享实时信号买入（每 BUY_SCAN_INTERVAL 秒一次，避免频繁换手）
     last_buy = float(p.get("_last_buy_ts") or 0)
     if time.time() - last_buy >= BUY_SCAN_INTERVAL and len(positions) < max_positions:
-        pool = _pool_from_cache(daily, p)
-        reduction = set(daily.get("reduction") or [])
-        signals = _screen_live(daily, pool, reduction, quotes, p, today)
         held_codes = {x["ts_code"] for x in positions}
         equity = cash + sum(
             quotes.get(x["ts_code"], {}).get("close", float(x["buy_price"])) * int(x["shares"])
@@ -438,36 +655,73 @@ def scan_account(acc, daily, quotes, today):
                 amount = buy_px * shares
                 fee = _fee_buy(amount, p)
             cash -= amount + fee
-            sb_upsert("sim_positions", {
+            ups_positions.append({
                 "user_id": user_id, "ts_code": code, "name": sig["name"],
                 "shares": shares, "buy_price": round(buy_px, 3), "buy_fee": round(fee, 2),
                 "buy_date": today, "source": sig["source"],
-            }, "user_id,ts_code")
+            })
             positions.append({"ts_code": code, "buy_price": buy_px, "shares": shares})
             events.append(f"买入 {code} {sig['name']} {shares}股 @{buy_px:.2f} ({sig['source']})")
             bought += 1
         if bought:
             p = dict(p)
             p["_last_buy_ts"] = time.time()
-            sb_request("PATCH", f"sim_accounts?user_id=eq.{urllib.parse.quote(user_id)}", {"params": p})
 
-    # 3) 更新账户现金与当日净值
+    # 3) 生成账户与净值变更（待批量提交）
     equity = cash + sum(
         quotes.get(x["ts_code"], {}).get("close", float(x["buy_price"])) * int(x["shares"])
         for x in positions
     )
-    sb_upsert("sim_accounts", {
-        "user_id": user_id, "cash": round(cash, 2), "params": p,
-        "last_scan_at": datetime.now(BEIJING_TZ).isoformat(), "updated_at": datetime.now(BEIJING_TZ).isoformat(),
-    }, "user_id")
-    sb_upsert("sim_equity", {
-        "user_id": user_id, "trade_date": today, "equity": round(equity, 2),
-        "cash": round(cash, 2), "positions": len(positions),
-    }, "user_id,trade_date")
-    return events
+    now_iso = datetime.now(BEIJING_TZ).isoformat()
+    changes = {
+        "accounts": [{
+            "user_id": user_id, "cash": round(cash, 2), "params": p,
+            "last_scan_at": now_iso, "updated_at": now_iso,
+        }],
+        "equity": [{
+            "user_id": user_id, "trade_date": today, "equity": round(equity, 2),
+            "cash": round(cash, 2), "positions": len(positions),
+        }],
+        "trades": ins_trades,
+        "positions_upsert": ups_positions,
+        "positions_delete": del_positions,
+    }
+    return events, changes
 
+
+def flush_batch(changes):
+    """批量提交所有用户变更：每轮固定 2~5 类 REST 请求，与用户数无关"""
+    sb_upsert("sim_accounts", changes["accounts"], "user_id")
+    sb_upsert("sim_equity", changes["equity"], "user_id,trade_date")
+    if changes["trades"]:
+        sb_insert("sim_trades", changes["trades"])
+    if changes["positions_upsert"]:
+        sb_upsert("sim_positions", changes["positions_upsert"], "user_id,ts_code")
+    # 按用户合并同用户的卖出代码，一次 DELETE 覆盖多只
+    by_user = {}
+    for uid, code in changes["positions_delete"]:
+        by_user.setdefault(uid, []).append(code)
+    for uid, codes in by_user.items():
+        u = urllib.parse.quote(f'"{uid}"')
+        c = urllib.parse.quote(",".join(f'"{x}"' for x in codes))
+        sb_request("DELETE", f"sim_positions?user_id=eq.{u}&ts_code=in.({c})")
+
+
+def fetch_all_active_positions(user_ids):
+    """批量读取启用账户的持仓（每批 150 个 user_id，避免 URL 过长）"""
+    out = {}
+    for i in range(0, len(user_ids), 150):
+        batch = user_ids[i:i + 150]
+        u = urllib.parse.quote(",".join(f'"{x}"' for x in batch))
+        for row in sb_get(f"sim_positions?select=user_id,ts_code,name,shares,buy_price,buy_fee,buy_date,source&user_id=in.({u})"):
+            out.setdefault(row["user_id"], []).append(row)
+    return out
+
+
+# ==================== 主循环 ====================
 
 def main():
+    global REST_CALLS
     if not SUPABASE_URL or not SUPABASE_KEY:
         log("❌ 缺少 SUPABASE_URL / SUPABASE_SECRET_KEY")
         return 1
@@ -475,52 +729,108 @@ def main():
         log("❌ 缺少 TUSHARE_TOKEN")
         return 1
 
-    probed = probe_futu_a_share()
-    if not probed:
-        log("⚠️ 富途 A 股行情不可用，引擎仍启动，待 OpenD 开通后自动恢复")
+    try:
+        CLIENT.ensure()
+        CLIENT.sync_subscriptions(["SH.600519"])
+        q = CLIENT.quotes(["SH.600519"]).get("SH.600519")
+        log("富途 OpenD 实时行情自检: " + (
+            f"✅ 正常 {q['close']}" if q else "⚠️ 暂不可用，等待 OpenD 恢复"
+        ))
+    except Exception as e:
+        log(f"⚠️ 富途连接异常（引擎仍启动，待恢复）: {str(e)[:120]}")
+        CLIENT.close()
 
-    daily = refresh_daily_data(force=False)
-    log("常驻实时模拟盘引擎已启动，等待交易时段...")
+    hist_compact = load_hist_compact()
+    daily = refresh_daily_data(force=False, hist_compact=hist_compact)
+    daily["hist_compact"] = hist_compact or load_hist_compact()
+    log("常驻实时模拟盘引擎已启动（富途实时热点 + 共享信号 + 批量账户执行），等待交易时段...")
+
     last_daily_day = daily.get("day")
-    last_buy_scan = 0
+    last_hot_ts = 0
+    last_hot_sectors = load_cache("live_hot_snapshot.json") or []
 
     while True:
+        t0 = time.monotonic()
+        REST_CALLS = 0
         try:
             now = datetime.now(BEIJING_TZ)
             today = now.strftime("%Y%m%d")
             if daily.get("day") != today or last_daily_day != today:
                 daily = refresh_daily_data(force=True)
+                daily["hist_compact"] = load_hist_compact()
                 last_daily_day = daily.get("day")
-            if not is_trading_now():
-                time.sleep(30)
-                continue
 
-            accounts = sb_get("sim_accounts?enabled=eq.true")
-            if not accounts:
+            trading = is_trading_now()
+            hot_interval = HOT_REFRESH_INTERVAL if trading else HOT_REFRESH_IDLE_INTERVAL
+            accounts = sb_get("sim_accounts?enabled=eq.true") if trading else []
+            held_codes = set()
+            if accounts:
+                pos_map = fetch_all_active_positions([a["user_id"] for a in accounts])
+                for rows in pos_map.values():
+                    held_codes.update(r["ts_code"] for r in rows if r.get("ts_code"))
+
+            need_hot = (time.time() - last_hot_ts >= hot_interval)
+            stock_quotes_futu = {}
+            if need_hot:
+                try:
+                    last_hot_sectors, stock_quotes_futu = refresh_futu_hot(
+                        daily, daily.get("hist_compact"), held_codes, t0)
+                    last_hot_ts = time.time()
+                except Exception as e:
+                    log(f"⚠️ 富途热点刷新异常: {str(e)[:140]}")
+                    CLIENT.close()
+                    last_hot_ts = time.time()
+            elif trading:
+                # 非热点刷新轮：直接复用订阅池取最新报价
+                try:
+                    stock_quotes_futu = CLIENT.quotes(sorted(CLIENT.subs))
+                except Exception:
+                    CLIENT.close()
+
+            quotes_ts = futu_ts_to_quote(stock_quotes_futu)
+            if not trading:
+                time.sleep(SCAN_INTERVAL)
+                continue
+            if not accounts or not quotes_ts:
                 time.sleep(SCAN_INTERVAL)
                 continue
 
-            # 汇总所有启用用户需要实时报价的股票，只拉一次行情
-            all_codes = set((daily.get("pool") or {}).keys())
-            for acc in accounts:
-                rows = sb_get(f"sim_positions?user_id=eq.{urllib.parse.quote(acc['user_id'])}&select=ts_code")
-                all_codes.update(r["ts_code"] for r in rows if r.get("ts_code"))
-            quotes = get_futu_quotes(sorted(all_codes))
-            if not quotes:
-                time.sleep(SCAN_INTERVAL)
-                continue
-
+            # 共享信号：按用户参数签名去重，通常只算 1 次
+            sig_cache = {}
+            changes = {
+                "accounts": [], "equity": [], "trades": [],
+                "positions_upsert": [], "positions_delete": [],
+            }
+            buy_count, sell_count = 0, 0
             for acc in accounts:
                 try:
-                    events = scan_account(acc, daily, quotes, today)
+                    key = _sig_key(acc.get("params") or {})
+                    if key not in sig_cache:
+                        pool = build_live_pool(daily, last_hot_sectors, acc.get("params") or {})
+                        sig_cache[key] = screen_live_compact(
+                            daily, pool, daily.get("reduction") or [], quotes_ts,
+                            acc.get("params") or {}, today)
+                    events, ch = scan_account_in_memory(
+                        acc, pos_map.get(acc["user_id"], []), daily,
+                        sig_cache[key], quotes_ts, today)
+                    for k in changes:
+                        changes[k].extend(ch[k])
+                    buy_count += len(ch["positions_upsert"])
+                    sell_count += len(ch["trades"])
                     for e in events:
                         log(f"[{acc['user_id'][:8]}] {e}")
                 except Exception as e:
-                    log(f"⚠️ 用户 {str(acc.get('user_id'))[:8]} 扫描异常: {str(e)[:160]}")
-            time.sleep(SCAN_INTERVAL)
+                    log(f"⚠️ 用户 {str(acc.get('user_id'))[:8]} 扫描异常（已隔离）: {str(e)[:160]}")
+
+            if changes["accounts"]:
+                flush_batch(changes)
+            log(f"扫描完成: 启用用户 {len(accounts)} | 订阅 {len(CLIENT.subs)} | 参数组 {len(sig_cache)} | "
+                f"信号 {sum(len(v) for v in sig_cache.values())} | 买 {buy_count} 卖 {sell_count} | "
+                f"REST {REST_CALLS} 次 | 耗时 {time.monotonic() - t0:.1f}s")
+            time.sleep(max(1, SCAN_INTERVAL - (time.monotonic() - t0)))
         except KeyboardInterrupt:
             log("引擎退出")
-            futu_close()
+            CLIENT.close()
             return 0
         except Exception as e:
             log(f"⚠️ 主循环异常: {str(e)[:160]}，15秒后重试")
