@@ -14,9 +14,11 @@ A股热点龙头买点筛选核心（纯标准库，供 Streamlit App 与 GitHub
 
 import json
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 TUSHARE_API = "http://api.tushare.pro"
@@ -48,6 +50,26 @@ PSEUDO_KEYWORDS = (
 
 TOKEN = ""
 
+# 全局请求限速（避免多线程并发触发 Tushare 频率限制）
+_RATE_LOCK = threading.Lock()
+_RATE_TS = []
+MAX_QPS = 12.0
+HISTORY_CACHE_TTL = 1800
+_HISTORY_CACHE = {}
+
+
+def _throttle():
+    """全局滑动窗口限速，每秒最多 MAX_QPS 次请求"""
+    while True:
+        with _RATE_LOCK:
+            now = time.monotonic()
+            _RATE_TS[:] = [t for t in _RATE_TS if now - t < 1.0]
+            if len(_RATE_TS) < MAX_QPS:
+                _RATE_TS.append(now)
+                return
+            wait = 1.0 - (now - _RATE_TS[0]) + 0.01
+        time.sleep(min(wait, 0.1))
+
 
 def set_token(token):
     global TOKEN
@@ -70,6 +92,7 @@ def tushare_call(api_name, params=None, fields="", token=None, logger=None):
     body = json.dumps(payload).encode("utf-8")
     for attempt in range(3):
         try:
+            _throttle()
             req = urllib.request.Request(
                 TUSHARE_API, data=body, headers={"Content-Type": "application/json"}
             )
@@ -78,11 +101,13 @@ def tushare_call(api_name, params=None, fields="", token=None, logger=None):
             if data.get("code") != 0:
                 if attempt == 0 and logger:
                     logger(f"  ⚠️ {api_name} 返回: {data.get('msg')}")
+                if "每分钟" in str(data.get("msg") or "") or "频率" in str(data.get("msg") or ""):
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
                 return []
             d = data.get("data") or {}
             cols = d.get("fields") or []
             rows = d.get("items") or []
-            time.sleep(REQUEST_INTERVAL)
             return [dict(zip(cols, r)) for r in rows]
         except Exception as e:
             if attempt == 2 and logger:
@@ -135,14 +160,19 @@ def build_candidate_pool(
     hot_sector_names = set()
     log_fn = logger or log
 
-    for d in recent:
-        rows = tushare_call(
+    def _index_day(d):
+        return tushare_call(
             "dc_index",
             {"trade_date": d, "idx_type": "概念板块"},
             "ts_code,name,pct_change,leading_code,leading",
             token=token,
             logger=logger,
         )
+
+    with ThreadPoolExecutor(max_workers=min(8, len(recent))) as ex:
+        index_by_day = list(ex.map(_index_day, recent))
+
+    for rows in index_by_day:
         clean = [
             r for r in rows
             if r.get("ts_code") and r.get("name") and not is_pseudo_concept(r["name"])
@@ -163,34 +193,24 @@ def build_candidate_pool(
                     e["is_leader"] = True
     log_fn(f"近{len(recent)}日热点板块去重后 {len(hot_sector_names)} 个")
 
+    latest = trade_days[-1]
+    member_jobs = []
     if include_hot_sectors:
-        latest = trade_days[-1]
-        for code, name in sorted(hot_sector_names):
-            rows = tushare_call(
-                "dc_member",
-                {"ts_code": code, "trade_date": latest},
-                "con_code,name",
-                token=token,
-                logger=logger,
-            )
-            for r in rows[:max_members]:
-                c = (r.get("con_code") or "").strip()
-                if not c.endswith((".SH", ".SZ", ".BJ")):
-                    continue
-                e = pool.setdefault(
-                    c,
-                    {"name": r.get("name") or "", "hot_sectors": set(), "is_ma": False, "is_leader": False},
-                )
-                e["hot_sectors"].add(name)
-
+        member_jobs += [(code, name, False, max_members) for code, name in sorted(hot_sector_names)]
     if include_ma:
-        latest = trade_days[-1]
-        for code in MA_CONCEPT_CODES:
-            rows = tushare_call(
-                "dc_member", {"ts_code": code, "trade_date": latest}, "con_code,name",
-                token=token, logger=logger,
-            )
-            for r in rows:
+        member_jobs += [(code, "", True, 10**6) for code in MA_CONCEPT_CODES]
+
+    def _member_job(job):
+        code, name, is_ma, limit = job
+        rows = tushare_call(
+            "dc_member", {"ts_code": code, "trade_date": latest}, "con_code,name",
+            token=token, logger=logger,
+        )
+        return name, is_ma, limit, rows
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for name, is_ma, limit, rows in ex.map(_member_job, member_jobs):
+            for r in rows[:limit]:
                 c = (r.get("con_code") or "").strip()
                 if not c.endswith((".SH", ".SZ", ".BJ")):
                     continue
@@ -198,45 +218,59 @@ def build_candidate_pool(
                     c,
                     {"name": r.get("name") or "", "hot_sectors": set(), "is_ma": False, "is_leader": False},
                 )
-                e["is_ma"] = True
+                if name:
+                    e["hot_sectors"].add(name)
+                if is_ma:
+                    e["is_ma"] = True
 
     log_fn(f"候选池共 {len(pool)} 只（热点成分/领涨股/并购题材）")
     return pool
 
 
-def fetch_history(trade_days, pool, history_days=HISTORY_TRADING_DAYS, token=None, logger=None):
-    """按交易日拉全市场日线，只保留候选池股票，返回 {ts_code: [bar按日期升序]}"""
-    hist = {c: [] for c in pool}
+def fetch_history(trade_days, pool, history_days=HISTORY_TRADING_DAYS, token=None, logger=None, max_workers=12):
+    """按交易日并发拉全市场日线（带全局限速与会话缓存），只保留候选池股票"""
     days = trade_days[-history_days:]
+    pool_keys = tuple(sorted(pool.keys()))
+    cache_key = (
+        days[0] if days else "", days[-1] if days else "", len(days), pool_keys,
+    )
+    cached = _HISTORY_CACHE.get(cache_key)
+    if cached and time.time() - cached[0] < HISTORY_CACHE_TTL:
+        return {c: list(cached[1].get(c, [])) for c in pool}
+
+    hist = {c: [] for c in pool}
     log_fn = logger or log
-    for i, d in enumerate(days, 1):
-        rows = tushare_call(
-            "daily",
-            {"trade_date": d},
-            "ts_code,trade_date,open,high,low,close,vol",
-            token=token,
-            logger=logger,
-        )
-        for r in rows:
-            c = r.get("ts_code")
-            if c in hist:
-                try:
-                    bar = {
-                        "date": d,
-                        "open": float(r.get("open") or 0),
-                        "high": float(r.get("high") or 0),
-                        "low": float(r.get("low") or 0),
-                        "close": float(r.get("close") or 0),
-                        "vol": float(r.get("vol") or 0),
-                    }
-                    if bar["close"] > 0:
-                        hist[c].append(bar)
-                except (TypeError, ValueError):
-                    continue
-        if i % 50 == 0 or i == len(days):
-            log_fn(f"  日线进度 {i}/{len(days)} 交易日")
+    fields = "ts_code,trade_date,open,high,low,close,vol"
+
+    def _one_day(d):
+        return d, tushare_call("daily", {"trade_date": d}, fields, token=token, logger=logger)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        for i, (d, rows) in enumerate(ex.map(_one_day, days), 1):
+            for r in rows:
+                c = r.get("ts_code")
+                if c in hist:
+                    try:
+                        bar = {
+                            "date": d,
+                            "open": float(r.get("open") or 0),
+                            "high": float(r.get("high") or 0),
+                            "low": float(r.get("low") or 0),
+                            "close": float(r.get("close") or 0),
+                            "vol": float(r.get("vol") or 0),
+                        }
+                        if bar["close"] > 0:
+                            hist[c].append(bar)
+                    except (TypeError, ValueError):
+                        continue
+            if i % 50 == 0 or i == len(days):
+                log_fn(f"  日线进度 {i}/{len(days)} 交易日（并发{max_workers}）")
+
     for c in hist:
         hist[c].sort(key=lambda b: b["date"])
+    if len(_HISTORY_CACHE) >= 3:
+        _HISTORY_CACHE.pop(next(iter(_HISTORY_CACHE)))
+    _HISTORY_CACHE[cache_key] = (time.time(), hist)
     return hist
 
 
@@ -244,26 +278,29 @@ def get_reduction_codes(buy_date, lookback_days=REDUCTION_LOOKBACK_DAYS, token=N
     """近半年内有减持公告(DE)的股票集合（按 15 天分段，避免单次 3000 行上限）"""
     end = datetime.strptime(buy_date, "%Y%m%d")
     start = end - timedelta(days=lookback_days)
-    codes = set()
+    segs = []
     cur = start
     while cur <= end:
         seg_end = min(cur + timedelta(days=14), end)
-        rows = tushare_call(
+        segs.append((cur.strftime("%Y%m%d"), seg_end.strftime("%Y%m%d")))
+        cur = seg_end + timedelta(days=1)
+
+    def _one_seg(seg):
+        return tushare_call(
             "stk_holdertrade",
-            {
-                "start_date": cur.strftime("%Y%m%d"),
-                "end_date": seg_end.strftime("%Y%m%d"),
-                "trade_type": "DE",
-            },
+            {"start_date": seg[0], "end_date": seg[1], "trade_type": "DE"},
             "ts_code,ann_date,in_de",
             token=token,
             logger=logger,
         )
-        for r in rows:
-            c = (r.get("ts_code") or "").strip()
-            if c:
-                codes.add(c)
-        cur = seg_end + timedelta(days=1)
+
+    codes = set()
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for rows in ex.map(_one_seg, segs):
+            for r in rows:
+                c = (r.get("ts_code") or "").strip()
+                if c:
+                    codes.add(c)
     (logger or log)(f"近 {lookback_days} 天有减持公告的股票 {len(codes)} 只")
     return codes
 

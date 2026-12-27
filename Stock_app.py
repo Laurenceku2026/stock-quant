@@ -5487,7 +5487,7 @@ def render_user_screener():
     with col_run:
         run_btn = guard_button("🔍 开始选股", type="primary", key="scr_run_btn", use_container_width=True)
     with col_note:
-        st.caption("专业版无限使用，免费用户可试用 30 次 · 日线 265 交易日，首次约 1–2 分钟")
+        st.caption("专业版无限使用，免费用户可试用 30 次 · 日线 265 交易日，并发加速后约 40–60 秒")
 
     if run_btn:
         if not consume_free_trial(st.session_state.user_id, st.session_state.get("access_token")):
@@ -5549,6 +5549,198 @@ def render_user_screener():
                     st.success(msg)
                 else:
                     st.error(msg)
+
+
+# ==================== 实时模拟盘 ====================
+
+def run_simulator(screen_kwargs, sim_kwargs):
+    """基于用户选股 5 条件 + 资金风控参数运行最近 N 个交易日的模拟盘"""
+    core = _load_signal_core()
+    import sim_trader
+
+    end = datetime.now()
+    start = end - timedelta(days=1000)
+    cal_rows = core.tushare_call(
+        "trade_cal",
+        {"exchange": "SSE", "start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d"), "is_open": "1"},
+        "cal_date",
+    )
+    trade_days = sorted({r["cal_date"] for r in cal_rows if r.get("cal_date")})
+    if len(trade_days) < int(screen_kwargs["year_ma"]) + int(sim_kwargs["sim_days"]) + 10:
+        return {"error": "交易日数据不足，请降低年线天数或模拟交易日数"}
+
+    resonance_sectors = None
+    if screen_kwargs.get("resonance_min", 0) > 0:
+        try:
+            true_hot = get_true_hot_sectors(limit=300)
+            resonance_sectors = {str(r.get("name", "")): int(r.get("resonance", 0)) for r in true_hot}
+        except Exception:
+            resonance_sectors = None
+
+    pool = core.build_candidate_pool(
+        trade_days,
+        topn=int(screen_kwargs["topn"]),
+        max_members=int(screen_kwargs["max_members"]),
+        lookback_days=int(screen_kwargs["hot_days"]),
+        include_hot_sectors=screen_kwargs["include_hot_sectors"],
+        include_leaders=screen_kwargs["include_leaders"],
+        include_ma=screen_kwargs["include_ma"],
+        resonance_min=int(screen_kwargs.get("resonance_min", 0)),
+        resonance_sectors=resonance_sectors,
+    )
+    if not pool:
+        return {"error": "候选池为空，请检查 Tushare 数据"}
+
+    hist_days = int(screen_kwargs["year_ma"]) + 35 + int(sim_kwargs["sim_days"])
+    hist = core.fetch_history(trade_days, pool, hist_days)
+    reduction_codes = (
+        core.get_reduction_codes(trade_days[-1], lookback_days=int(screen_kwargs["reduction_days"]))
+        if screen_kwargs.get("check_reduction", True) else set()
+    )
+    return sim_trader.run_simulation(
+        trade_days, pool, hist, reduction_codes,
+        sim_params=sim_kwargs,
+        screen_params={
+            "year_ma": int(screen_kwargs["year_ma"]),
+            "half_ma": int(screen_kwargs["half_ma"]),
+            "breakout_near_pct": float(screen_kwargs["breakout_pct"]) / 100.0,
+            "min_streak": int(screen_kwargs["min_streak"]),
+            "j_threshold": float(screen_kwargs["j_threshold"]),
+            "check_reduction": bool(screen_kwargs.get("check_reduction", True)),
+        },
+    )
+
+
+def render_simulator():
+    """实时模拟盘：起始资金可输入，参数与用户选股一致预设，另含仓位/止损/止盈/费率"""
+    st.markdown("#### 💼 实时模拟盘")
+    st.caption("用与「用户选股」相同的 5 条件产生买点，按 T+1 与资金风控规则模拟真实成交；信号用 T-1 收盘数据，买入按次日开盘，计入滑点/佣金/印花税")
+
+    with st.expander("⚙️ 选股参数（与用户选股一致，预设可改）", expanded=False):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            sim_hot_days = st.number_input("热点回溯交易日", 1, 10, 3, key="sim_hot_days")
+            sim_topn = st.number_input("每日热点板块 TOP N", 5, 50, 15, key="sim_topn")
+            sim_max_members = st.number_input("每板块成分股上限", 5, 100, 30, key="sim_max_members")
+        with c2:
+            sim_year_ma = st.number_input("年线 MA 天数", 100, 500, 250, key="sim_year_ma")
+            sim_half_ma = st.number_input("半年线 MA 天数", 30, 250, 120, key="sim_half_ma")
+            sim_breakout = st.number_input("面临突破阈值(%)", 0.5, 10.0, 3.0, 0.5, key="sim_breakout")
+        with c3:
+            sim_streak = st.number_input("MACD红柱连续天数", 1, 10, 3, key="sim_streak")
+            sim_j = st.number_input("KDJ J 上限", 20, 100, 80, key="sim_j")
+            sim_red_days = st.number_input("无减持回溯天数", 30, 365, 180, key="sim_red_days")
+        b1, b2, b3, b4 = st.columns(4)
+        with b1:
+            sim_inc_hot = st.checkbox("基于热点板块成分股", True, key="sim_inc_hot")
+        with b2:
+            sim_inc_leader = st.checkbox("基于热点板块龙头股", True, key="sim_inc_leader")
+        with b3:
+            sim_inc_ma = st.checkbox("含并购题材", True, key="sim_inc_ma")
+        with b4:
+            sim_use_res = st.checkbox("短中长共振", False, key="sim_use_res")
+        sim_res_min = st.slider("最少共振周期数（满分4）", 2, 4, 3, key="sim_res_min") if sim_use_res else 0
+        sim_chk_red = st.checkbox("排除近半年内股东减持", True, key="sim_chk_red")
+
+    with st.expander("💰 资金与风控参数（预设可改）", expanded=True):
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            start_cash = st.number_input("起始资金（元）", 1000.0, 10000000.0, 50000.0, 1000.0, key="sim_cash")
+            sim_days = st.number_input("模拟交易日数", 10, 250, 60, key="sim_days")
+            max_positions = st.number_input("最大持仓只数", 1, 20, 5, key="sim_max_pos")
+        with c2:
+            position_pct = st.number_input("单票仓位上限(%)", 5.0, 100.0, 20.0, 1.0, key="sim_pos_pct")
+            max_new_per_day = st.number_input("每日最多新开仓", 1, 10, 2, key="sim_max_new")
+            max_hold_days = st.number_input("最长持有交易日", 1, 120, 20, key="sim_hold_days")
+        with c3:
+            stop_loss_pct = st.number_input("止损线(%)", 1.0, 50.0, 8.0, 0.5, key="sim_stop")
+            take_profit_pct = st.number_input("止盈线(%)", 1.0, 200.0, 20.0, 1.0, key="sim_tp")
+            buy_on = st.selectbox("买入价基准", ["next_open", "signal_close"], index=0,
+                                  format_func=lambda x: "次日开盘价" if x == "next_open" else "信号日收盘价",
+                                  key="sim_buy_on")
+        with c4:
+            slippage_pct = st.number_input("单边滑点(‰)", 0.0, 10.0, 1.0, 0.1, key="sim_slip") / 1000.0
+            commission_rate = st.number_input("佣金(‰，最低5元)", 0.0, 5.0, 0.25, 0.05, key="sim_comm") / 1000.0
+            stamp_tax_rate = st.number_input("卖出印花税(‰)", 0.0, 5.0, 0.5, 0.1, key="sim_tax") / 1000.0
+            t_plus_1 = st.checkbox("T+1 限制（A股）", True, key="sim_tplus1")
+
+    col_run, col_note = st.columns([1, 4], vertical_alignment="center")
+    with col_run:
+        run_btn = guard_button("▶️ 运行模拟盘", type="primary", key="sim_run_btn", use_container_width=True)
+    with col_note:
+        st.caption("并发拉取日线，约 60–90 秒 · 专业版无限使用，免费用户可试用 30 次")
+
+    if run_btn:
+        if not consume_free_trial(st.session_state.user_id, st.session_state.get("access_token")):
+            st.warning("免费 30 次已用完，请升级专业版")
+        else:
+            screen_kwargs = {
+                "hot_days": sim_hot_days, "topn": sim_topn, "max_members": sim_max_members,
+                "year_ma": sim_year_ma, "half_ma": sim_half_ma, "breakout_pct": sim_breakout,
+                "min_streak": sim_streak, "j_threshold": sim_j, "reduction_days": sim_red_days,
+                "include_hot_sectors": sim_inc_hot, "include_leaders": sim_inc_leader,
+                "include_ma": sim_inc_ma, "resonance_min": sim_res_min,
+                "check_reduction": sim_chk_red,
+            }
+            sim_kwargs = {
+                "start_cash": start_cash, "sim_days": sim_days,
+                "max_positions": max_positions, "position_pct": position_pct / 100.0,
+                "max_new_per_day": max_new_per_day, "max_hold_days": max_hold_days,
+                "stop_loss_pct": stop_loss_pct / 100.0, "take_profit_pct": take_profit_pct / 100.0,
+                "buy_on": buy_on, "slippage_pct": slippage_pct,
+                "commission_rate": commission_rate, "min_commission": 5.0,
+                "stamp_tax_rate": stamp_tax_rate, "t_plus_1": t_plus_1,
+            }
+            with st.spinner("正在拉取热点板块与日线数据并运行模拟盘，约 60–90 秒..."):
+                try:
+                    res = run_simulator(screen_kwargs, sim_kwargs)
+                    st.session_state["sim_result"] = res
+                    st.session_state["sim_params"] = sim_kwargs
+                except Exception as e:
+                    st.session_state["sim_result"] = {"error": str(e)[:200]}
+
+    res = st.session_state.get("sim_result")
+    if not res:
+        return
+    if res.get("error"):
+        st.warning(f"模拟盘未完成：{res['error']}")
+        return
+
+    st.caption(f"📅 模拟区间 {res['period']} | 起始 ¥{res['start_cash']:,.2f} | 买点信号 {res['signals_count']} 次")
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("期末总资产", f"¥{res['end_equity']:,.2f}")
+    m2.metric("总收益率", f"{res['total_return']:+.2f}%", delta_color="inverse")
+    m3.metric("最大回撤", f"-{res['max_drawdown']:.2f}%")
+    m4.metric("已平仓胜率", f"{res['win_rate']:.1f}%", f"{res['wins']}/{res['trades']} 笔")
+    m5.metric("当前持仓", f"{len(res['positions'])} 只")
+
+    eq = pd.DataFrame(res["equity_curve"])
+    if not eq.empty:
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(
+            x=eq["date"], y=eq["equity"], mode="lines", name="总资产",
+            fill="tozeroy", fillcolor="rgba(255,75,75,0.10)",
+            line=dict(color="#ff4b4b", width=2),
+        ))
+        fig.update_layout(
+            title="模拟盘净值曲线", height=320,
+            margin=dict(l=20, r=20, t=45, b=20),
+            xaxis_title="交易日", yaxis_title="资产（元）",
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+    sub_pos, sub_log = st.tabs(["📌 当前持仓", "📋 交易明细"])
+    with sub_pos:
+        if res["positions"]:
+            st.dataframe(pd.DataFrame(res["positions"]), use_container_width=True, hide_index=True)
+        else:
+            st.info("当前空仓")
+    with sub_log:
+        if res["trade_log"]:
+            st.dataframe(pd.DataFrame(res["trade_log"]), use_container_width=True, hide_index=True)
+        else:
+            st.info("模拟区间内尚无已平仓交易")
+    st.caption("⚠️ 模拟结果仅供策略研究参考，不构成投资建议；历史表现不代表未来收益。")
 
 
 # ==================== 微信提醒绑定（用户自助，数据存 Supabase） ====================
@@ -5688,7 +5880,7 @@ def render_wechat_push_settings():
     if not selected_times:
         selected_times = ["09:00"]
     enabled = st.checkbox("开启每日微信提醒", value=bool(setting.get("enabled", True)), key="wx_enabled")
-    st.caption("点「测试推送」会立即把当时的十大财经新闻 + 用户选股结果发到你微信；同一交易日内多次定时推送基于同一份日线选股结果")
+    st.caption("点「推送」立即发送当下十大财经新闻 + 用户选股结果（选股基于最近交易日收盘日线，非盘中逐秒行情）；同一交易日多次定时推送内容相同")
 
     c1, c2 = st.columns(2)
     with c1:
@@ -5704,11 +5896,11 @@ def render_wechat_push_settings():
                 else:
                     st.error(msg)
     with c2:
-        if guard_button("📤 测试推送", key="wx_test_btn", use_container_width=True):
+        if guard_button("📤 推送", key="wx_test_btn", use_container_width=True):
             if not (sendkey or "").strip():
                 st.warning("请先填写 SendKey")
             else:
-                with st.spinner("正在汇总当时十大财经新闻与用户选股结果，首次选股约需 1–2 分钟..."):
+                with st.spinner("正在汇总最新十大财经新闻与用户选股结果，首次约需 40–60 秒..."):
                     news = get_finance_news(limit=10)
                     cached = st.session_state.get("scr_results") or []
                     if cached:
@@ -8141,12 +8333,13 @@ def render_main_app():
         init_all_module_weights()
 
     # 主页面分 5 个 Tab
-    tab_news, tab_brief, tab_pool, tab_analysis, tab_backtest = st.tabs([
+    tab_news, tab_brief, tab_pool, tab_analysis, tab_backtest, tab_sim = st.tabs([
         "📰 十大重点财经新闻",
         "📊 市场简报",
         "⭐ 推荐股票池 / 用户选股",
         "🔍 个股分析 / 实操信号",
         "🧪 回测功能",
+        "💼 实时模拟盘",
     ])
 
     with tab_news:
@@ -8171,6 +8364,9 @@ def render_main_app():
 
     with tab_backtest:
         render_backtest()
+
+    with tab_sim:
+        render_simulator()
 
     st.caption("⚠️ 本系统仅供学术研究和娱乐参考。股市有风险，投资需谨慎。所有AI建议不构成投资建议。")
 
