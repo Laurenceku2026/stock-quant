@@ -137,11 +137,19 @@ def load_cache(name, max_age_sec=86400):
 
 
 def save_cache(name, obj):
+    os.makedirs(CACHE_DIR, exist_ok=True)
     p = _cache_path(name)
-    tmp = p + ".tmp"
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False)
-    os.replace(tmp, p)
+    tmp = f"{p}.{os.getpid()}.tmp"
+    for attempt in range(3):
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False)
+            os.replace(tmp, p)
+            return
+        except OSError as e:
+            if attempt == 2:
+                log(f"⚠️ 写缓存 {name} 失败（忽略，保留旧缓存）: {str(e)[:100]}")
+            time.sleep(0.2)
 
 
 def load_hist_compact():
@@ -165,16 +173,22 @@ def load_hist_compact():
 
 
 def save_hist_compact(data):
+    """流式写 gzip，避免一次性构造全市场大 list 拉高内存峰值"""
+    os.makedirs(CACHE_DIR, exist_ok=True)
     p = _cache_path("hist_all.json.gz")
-    tmp = p + ".tmp"
-    obj = {
-        "day": data["day"],
-        "last_trade_day": data["last_trade_day"],
-        "dates": data["dates"],
-        "bars": {c: list(arr) for c, arr in data["bars"].items()},
-    }
+    tmp = f"{p}.{os.getpid()}.tmp"
     with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=6) as f:
-        json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+        f.write('{"day":%s,"last_trade_day":%s,"dates":%s,"bars":{' % (
+            json.dumps(data["day"]), json.dumps(data["last_trade_day"]),
+            json.dumps(data["dates"], separators=(",", ":")),
+        ))
+        first = True
+        for c, arr in data["bars"].items():
+            if not first:
+                f.write(",")
+            first = False
+            f.write(json.dumps(c) + ":[" + ",".join(map(str, arr)) + "]")
+        f.write("}}")
     os.replace(tmp, p)
 
 
@@ -744,7 +758,11 @@ def main():
         CLIENT.close()
 
     hist_compact = load_hist_compact()
-    daily = refresh_daily_data(force=False, hist_compact=hist_compact)
+    try:
+        daily = refresh_daily_data(force=False, hist_compact=hist_compact)
+    except Exception as e:
+        log(f"⚠️ 首次每日刷新失败（进入主循环重试）: {str(e)[:140]}")
+        daily = {}
     daily["hist_compact"] = hist_compact or load_hist_compact()
     log("常驻实时模拟盘引擎已启动（富途实时热点 + 共享信号 + 批量账户执行），等待交易时段...")
 
@@ -841,4 +859,12 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        rc = main()
+    except Exception as e:
+        log(f"❌ 引擎致命异常: {str(e)[:200]}")
+        rc = 1
+    finally:
+        CLIENT.close()
+    # futu SDK 存在非守护线程，强制退出以保证 systemd 正常重启
+    os._exit(int(rc or 0))
