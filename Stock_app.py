@@ -151,24 +151,49 @@ st.markdown("""
         border-radius: 0.5rem;
     }
 
-    [data-testid="stTabs"] [data-baseweb="tab-panel"] {
-        border: 1px solid var(--default-border-color, rgba(120,120,120,0.35));
-        border-radius: 0 0.6rem 0.6rem 0.6rem;
-        padding: 1.1rem 1.2rem;
-        margin-top: 0.35rem;
-        background-color: var(--background-secondary, transparent);
+    /* 所有 Tab 区域加清晰可见外框（主 Tab 与子 Tab 均生效） */
+    [data-testid="stTabs"] {
+        border: 2px solid rgba(49, 51, 63, 0.38);
+        border-radius: 0.75rem;
+        padding: 0.65rem 0.75rem 0.45rem;
+        margin: 0.6rem 0 1rem;
+        background: rgba(127, 127, 127, 0.05);
     }
     [data-testid="stTabs"] [data-baseweb="tab-list"] {
-        gap: 0.35rem;
+        gap: 0.4rem;
         border-bottom: none;
+        padding-bottom: 0.2rem;
     }
     [data-testid="stTabs"] [data-baseweb="tab"] {
-        border: 1px solid var(--default-border-color, rgba(120,120,120,0.35));
-        border-radius: 0.5rem 0.5rem 0 0;
-        padding: 0.4rem 0.9rem;
+        border: 1.5px solid rgba(49, 51, 63, 0.32);
+        border-radius: 0.55rem;
+        padding: 0.45rem 0.95rem;
+        margin: 0;
     }
     [data-testid="stTabs"] [aria-selected="true"] {
-        border-bottom-color: transparent;
+        border-color: rgba(255, 75, 75, 0.85);
+        background: rgba(255, 75, 75, 0.10);
+        font-weight: 700;
+    }
+    [data-testid="stTabs"] [data-baseweb="tab-panel"] {
+        border: 1.5px solid rgba(49, 51, 63, 0.30);
+        border-radius: 0.55rem;
+        padding: 1rem 1.1rem;
+        margin-top: 0.55rem;
+        background: rgba(255, 255, 255, 0.45);
+    }
+    @media (prefers-color-scheme: dark) {
+        [data-testid="stTabs"] {
+            border-color: rgba(230, 233, 239, 0.40);
+            background: rgba(255, 255, 255, 0.03);
+        }
+        [data-testid="stTabs"] [data-baseweb="tab"],
+        [data-testid="stTabs"] [data-baseweb="tab-panel"] {
+            border-color: rgba(230, 233, 239, 0.32);
+        }
+        [data-testid="stTabs"] [data-baseweb="tab-panel"] {
+            background: rgba(255, 255, 255, 0.03);
+        }
     }
 </style>
 """, unsafe_allow_html=True)
@@ -5599,6 +5624,37 @@ def save_wechat_push_setting(user_id, sendkey, enabled=True, send_times=None):
         return False, str(e)[:120]
 
 
+def build_test_push_message(news, results, buy_date="", params_desc=""):
+    """组装「测试推送」消息：当时十大财经新闻 + 用户选股结果"""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    lines = [f"### 📰 十大重点财经新闻（{now}）", ""]
+    if news:
+        for i, n in enumerate(news[:10], 1):
+            title = (n.get("title") or "").replace("|", "｜")
+            src = (n.get("source") or "未知来源").replace("|", "｜")
+            lines.append(f"{i}. [{title}]({n.get('link', '')})")
+            lines.append(f"> {n.get('topic', '')} · {src} · {n.get('pub_date', '')}")
+            lines.append("")
+    else:
+        lines.append("> 新闻暂时无法获取，请稍后在 App 重试")
+        lines.append("")
+    lines += ["---", "", f"### 🎯 用户选股结果（{params_desc or '默认5条件'}）", ""]
+    if results:
+        lines.append(f"信号日 {buy_date}，共 {len(results)} 只符合：")
+        lines.append("")
+        for i, r in enumerate(results[:10], 1):
+            lines.append(
+                f"**{i}. {r['name']}（{r['code']}）** ¥{r['close']:.2f}\n"
+                f"> {r['ma_desc']}｜MACD红柱连{r['macd_streak']}日递增｜J={r['j']:.1f}｜{r['source']}"
+            )
+            lines.append("")
+    else:
+        lines.append("> 当前参数下暂无符合全部条件的股票，可在「用户选股」放宽参数后再测")
+        lines.append("")
+    lines.append("---\n*仅供研究参考，不构成投资建议*")
+    return f"📰新闻+A股选股 {now[5:16]}"[:32], "\n\n".join(lines)
+
+
 def render_wechat_push_settings():
     """左侧栏：输入 SendKey、最多选 5 个发送时间、测试推送、开关每日提醒"""
     st.markdown("#### 🔔 微信买点提醒")
@@ -5632,7 +5688,7 @@ def render_wechat_push_settings():
     if not selected_times:
         selected_times = ["09:00"]
     enabled = st.checkbox("开启每日微信提醒", value=bool(setting.get("enabled", True)), key="wx_enabled")
-    st.caption("提示：同一交易日内多次推送基于同一份日线选股结果；09:00 为盘前提醒（9:15 集合竞价前）")
+    st.caption("点「测试推送」会立即把当时的十大财经新闻 + 用户选股结果发到你微信；同一交易日内多次定时推送基于同一份日线选股结果")
 
     c1, c2 = st.columns(2)
     with c1:
@@ -5652,10 +5708,30 @@ def render_wechat_push_settings():
             if not (sendkey or "").strip():
                 st.warning("请先填写 SendKey")
             else:
-                core = _load_signal_core()
-                ok, msg = core.send_wechat(sendkey.strip(), "✅A股买点提醒绑定成功", f"测试消息送达，每日 {', '.join(selected_times)} 将自动推送符合5条件的买点股票。")
+                with st.spinner("正在汇总当时十大财经新闻与用户选股结果，首次选股约需 1–2 分钟..."):
+                    news = get_finance_news(limit=10)
+                    cached = st.session_state.get("scr_results") or []
+                    if cached:
+                        results = cached
+                        stats = st.session_state.get("scr_stats") or {}
+                        buy_date = stats.get("buy_date", "")
+                        params_desc = "当前用户选股参数"
+                    else:
+                        try:
+                            results, stats = run_user_screener()
+                            buy_date = stats.get("buy_date", "")
+                            params_desc = "默认5条件（热点板块+龙头股）"
+                        except Exception as e:
+                            results, stats = [], {"error": str(e)[:120]}
+                            buy_date, params_desc = "", "默认5条件"
+                    core = _load_signal_core()
+                    title, desp = build_test_push_message(news, results, buy_date, params_desc)
+                    ok, msg = core.send_wechat(sendkey.strip(), title, desp)
                 if ok:
-                    st.success("✅ 测试已发送，请查看微信")
+                    st.success(
+                        f"✅ 已推送：十大财经新闻（{len(news)}条）+ 选股结果（{len(results)}只），"
+                        "请查看微信「方糖 Connect」服务号"
+                    )
                     save_wechat_push_setting(user_id, sendkey.strip(), enabled, selected_times)
                 else:
                     st.error(f"推送失败：{msg}")
