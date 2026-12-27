@@ -41,8 +41,9 @@ def fetch_subscribed_sendkeys(slot=None):
     """从 Supabase 读取指定发送时间组内开启提醒的用户 SendKey，失败时优雅降级"""
     keys = []
     if SUPABASE_URL and SUPABASE_SECRET_KEY:
+        import urllib.parse
         base = f"{SUPABASE_URL}/rest/v1/user_wechat_push?enabled=eq.true&sendkey=neq."
-        url = base + (f"&send_time=eq.{slot}" if slot else "") + "&select=sendkey"
+        url = base + (f"&send_time=like.*{urllib.parse.quote(slot)}*" if slot else "") + "&select=sendkey"
         headers = {
             "apikey": SUPABASE_SECRET_KEY,
             "Authorization": f"Bearer {SUPABASE_SECRET_KEY}",

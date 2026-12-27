@@ -5529,15 +5529,30 @@ def render_user_screener():
 # ==================== 微信提醒绑定（用户自助，数据存 Supabase） ====================
 
 PUSH_TIME_LABELS = {
+    "08:30": "08:30 盘前早",
     "09:00": "09:00 盘前（推荐）",
-    "08:30": "08:30 早盘前",
+    "09:30": "09:30 开盘",
+    "10:30": "10:30 早盘中",
+    "11:30": "11:30 午间",
+    "13:30": "13:30 午后开盘",
+    "14:30": "14:30 尾盘前",
+    "15:00": "15:00 收盘",
     "18:00": "18:00 盘后",
 }
+MAX_PUSH_TIMES = 5
+
+
+def _parse_push_times(raw):
+    """解析逗号分隔的发送时间，兼容旧的单值 09:00"""
+    import re
+    items = re.split(r"[,，\s]+", str(raw or "09:00"))
+    times = [x.strip() for x in items if x.strip() in PUSH_TIME_LABELS]
+    return list(dict.fromkeys(times))[:MAX_PUSH_TIMES] or ["09:00"]
 
 
 def get_wechat_push_setting(user_id, access_token=None):
     """读取当前用户的微信提醒设置"""
-    default = {"sendkey": "", "enabled": True, "send_time": "09:00"}
+    default = {"sendkey": "", "enabled": True, "send_time": "09:00", "send_times": ["09:00"]}
     try:
         resp = supabase_request(
             "GET", f"{PUSH_SETTINGS_TABLE}?user_id=eq.{encode_supabase_eq(str(user_id))}&select=*",
@@ -5548,22 +5563,24 @@ def get_wechat_push_setting(user_id, access_token=None):
             if rows:
                 r = dict(default)
                 r.update(rows[0])
-                if r.get("send_time") not in PUSH_TIME_LABELS:
-                    r["send_time"] = "09:00"
+                times = _parse_push_times(r.get("send_time"))
+                r["send_times"] = times
+                r["send_time"] = ",".join(times)
                 return r
     except Exception:
         pass
     return default
 
 
-def save_wechat_push_setting(user_id, sendkey, enabled=True, send_time="09:00"):
-    """保存用户 SendKey、开关与发送时间（upsert）"""
+def save_wechat_push_setting(user_id, sendkey, enabled=True, send_times=None):
+    """保存用户 SendKey、开关与最多 5 个发送时间（逗号分隔存 send_time）"""
+    times = _parse_push_times(send_times if isinstance(send_times, str) else ",".join(send_times or []))
     try:
         payload = {
             "user_id": str(user_id),
             "sendkey": (sendkey or "").strip(),
             "enabled": bool(enabled),
-            "send_time": send_time if send_time in PUSH_TIME_LABELS else "09:00",
+            "send_time": ",".join(times),
             "updated_at": datetime.now().isoformat(),
         }
         headers = get_supabase_headers(use_secret=True)
@@ -5583,7 +5600,7 @@ def save_wechat_push_setting(user_id, sendkey, enabled=True, send_time="09:00"):
 
 
 def render_wechat_push_settings():
-    """左侧栏：输入 SendKey、选发送时间、测试推送、开关每日提醒"""
+    """左侧栏：输入 SendKey、最多选 5 个发送时间、测试推送、开关每日提醒"""
     st.markdown("#### 🔔 微信买点提醒")
     st.caption("微信扫码关注「方糖 Connect」→ 复制 SendKey 粘贴下方，绑定一次即自动推送")
     st.markdown("[获取 SendKey（10秒）](https://sct.ftqq.com/sendkey)")
@@ -5602,14 +5619,20 @@ def render_wechat_push_settings():
         key="wx_sendkey_input",
         placeholder="SCT51219...",
     )
-    time_options = list(PUSH_TIME_LABELS.values())
-    cur_idx = time_options.index(PUSH_TIME_LABELS.get(setting.get("send_time", "09:00"), time_options[0]))
-    time_label = st.selectbox(
-        "每日发送时间", time_options, index=cur_idx, key="wx_send_time",
-        help="09:00 盘前基于上一交易日收盘数据，赶在 9:15 集合竞价前；18:00 盘后基于当日收盘，用于次日",
+    time_keys = list(PUSH_TIME_LABELS.keys())
+    selected_times = st.multiselect(
+        f"每日发送时间（最多选 {MAX_PUSH_TIMES} 个）",
+        options=time_keys,
+        default=setting.get("send_times", ["09:00"]),
+        max_selections=MAX_PUSH_TIMES,
+        format_func=lambda k: PUSH_TIME_LABELS[k],
+        key="wx_send_times",
+        help="Server酱免费版每天 5 条，勾选最多 5 个时间点；同一交易日多次提醒基于同一份日线信号，内容相同",
     )
-    send_time = next(k for k, v in PUSH_TIME_LABELS.items() if v == time_label)
+    if not selected_times:
+        selected_times = ["09:00"]
     enabled = st.checkbox("开启每日微信提醒", value=bool(setting.get("enabled", True)), key="wx_enabled")
+    st.caption("提示：同一交易日内多次推送基于同一份日线选股结果；09:00 为盘前提醒（9:15 集合竞价前）")
 
     c1, c2 = st.columns(2)
     with c1:
@@ -5619,9 +5642,9 @@ def render_wechat_push_settings():
             elif not consume_free_trial(user_id, st.session_state.get("access_token")):
                 st.warning("免费 30 次已用完，请升级专业版")
             else:
-                ok, msg = save_wechat_push_setting(user_id, sendkey, enabled, send_time)
+                ok, msg = save_wechat_push_setting(user_id, sendkey, enabled, selected_times)
                 if ok:
-                    st.success(f"✅ {msg}（{send_time} 推送）")
+                    st.success(f"✅ {msg}（{', '.join(selected_times)}）")
                 else:
                     st.error(msg)
     with c2:
@@ -5630,10 +5653,10 @@ def render_wechat_push_settings():
                 st.warning("请先填写 SendKey")
             else:
                 core = _load_signal_core()
-                ok, msg = core.send_wechat(sendkey.strip(), "✅A股买点提醒绑定成功", f"测试消息送达，每日 {send_time} 将自动推送符合5条件的买点股票。")
+                ok, msg = core.send_wechat(sendkey.strip(), "✅A股买点提醒绑定成功", f"测试消息送达，每日 {', '.join(selected_times)} 将自动推送符合5条件的买点股票。")
                 if ok:
                     st.success("✅ 测试已发送，请查看微信")
-                    save_wechat_push_setting(user_id, sendkey.strip(), enabled, send_time)
+                    save_wechat_push_setting(user_id, sendkey.strip(), enabled, selected_times)
                 else:
                     st.error(f"推送失败：{msg}")
 
