@@ -5818,9 +5818,15 @@ def render_live_sim():
 
     sub_pos, sub_log = st.tabs(["📌 当前持仓", "📋 自动成交记录"])
     with sub_pos:
-        st.dataframe(pd.DataFrame(positions), use_container_width=True, hide_index=True) if positions else st.info("当前空仓，等待盘中买点信号")
+        if positions:
+            st.dataframe(pd.DataFrame(positions), use_container_width=True, hide_index=True)
+        else:
+            st.info("当前空仓，等待盘中买点信号")
     with sub_log:
-        st.dataframe(pd.DataFrame(trades), use_container_width=True, hide_index=True) if trades else st.info("暂无已平仓成交记录")
+        if trades:
+            st.dataframe(pd.DataFrame(trades), use_container_width=True, hide_index=True)
+        else:
+            st.info("暂无已平仓成交记录")
 
 
 def render_backtest_sim():
