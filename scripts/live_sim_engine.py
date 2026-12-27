@@ -158,44 +158,49 @@ def futu_close():
 
 
 def get_futu_quotes(tushare_codes):
-    """返回 {ts_code: {open,high,low,close,prev_close,vol}}，失败返回空 dict"""
-    codes = [to_futu(c) for c in tushare_codes if c and "." in str(c)]
+    """返回 {ts_code: {open,high,low,close,prev_close,vol}}，分批订阅/取价，失败返回空 dict"""
+    codes = sorted(set(to_futu(c) for c in tushare_codes if c and "." in str(c)))
     if not codes:
         return {}
+    batch_size = 100
     try:
         from futu import RET_OK, SubType
         ctx = futu_context()
         new_codes = sorted(set(codes) - _SUBSCRIBED)
-        if new_codes:
-            ret, _ = ctx.subscribe(new_codes, [SubType.QUOTE], subscribe_push=False)
+        for i in range(0, len(new_codes), batch_size):
+            batch = new_codes[i:i + batch_size]
+            ret, msg = ctx.subscribe(batch, [SubType.QUOTE], subscribe_push=False)
             if ret != RET_OK:
-                log(f"⚠️ 富途订阅失败: {_}")
+                log(f"⚠️ 富途订阅失败({len(batch)}只): {str(msg)[:120]}")
                 return {}
-            _SUBSCRIBED.update(new_codes)
+            _SUBSCRIBED.update(batch)
+        if new_codes:
             time.sleep(0.8)  # 富途订阅异步生效，稍等再取快照
-        ret, df = ctx.get_stock_quote(sorted(set(codes)))
-        if ret != RET_OK or df is None or len(df) == 0:
-            return {}
         out = {}
-        records = df.to_dict("records") if hasattr(df, "to_dict") else df
-        for r in records:
-            code = r.get("code")
-            if not code:
+        for i in range(0, len(codes), batch_size):
+            batch = codes[i:i + batch_size]
+            ret, df = ctx.get_stock_quote(batch)
+            if ret != RET_OK or df is None or len(df) == 0:
                 continue
-            try:
-                last = float(r.get("last_price") or 0)
-                if last <= 0:
+            records = df.to_dict("records") if hasattr(df, "to_dict") else df
+            for r in records:
+                code = r.get("code")
+                if not code:
                     continue
-                out[to_tushare(code)] = {
-                    "open": float(r.get("open_price") or last),
-                    "high": float(r.get("high_price") or last),
-                    "low": float(r.get("low_price") or last),
-                    "close": last,
-                    "prev_close": float(r.get("prev_close_price") or last),
-                    "vol": float(r.get("volume") or 0),
-                }
-            except (TypeError, ValueError):
-                continue
+                try:
+                    last = float(r.get("last_price") or 0)
+                    if last <= 0:
+                        continue
+                    out[to_tushare(code)] = {
+                        "open": float(r.get("open_price") or last),
+                        "high": float(r.get("high_price") or last),
+                        "low": float(r.get("low_price") or last),
+                        "close": last,
+                        "prev_close": float(r.get("prev_close_price") or last),
+                        "vol": float(r.get("volume") or 0),
+                    }
+                except (TypeError, ValueError):
+                    continue
         return out
     except Exception as e:
         log(f"⚠️ 富途实时行情异常（将重连）: {str(e)[:120]}")
