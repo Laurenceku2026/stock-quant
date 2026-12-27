@@ -17,6 +17,7 @@
 
 import json
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -77,6 +78,7 @@ class FutuQuoteClient:
         self.cooldown = cooldown
         self.ctx = None
         self.subs = {}  # futu_code -> subscribe_ts(monotonic)
+        self._blacklist = set()  # 富途不支持的代码（如部分北交所 BJ.920xxx）
 
     def ensure(self):
         if self.ctx is not None:
@@ -100,21 +102,31 @@ class FutuQuoteClient:
         ctx = self.ensure()
         ok = []
         for i in range(0, len(codes), BATCH_SIZE):
-            batch = codes[i:i + BATCH_SIZE]
-            try:
-                ret, msg = ctx.subscribe(batch, [SubType.QUOTE], subscribe_push=False)
-            except Exception as e:
-                self.log(f"⚠️ 富途订阅异常: {str(e)[:120]}")
-                self.close()
-                return ok
-            if ret != RET_OK:
+            batch = [c for c in codes[i:i + BATCH_SIZE] if c not in self._blacklist]
+            for _ in range(5):
+                if not batch:
+                    break
+                try:
+                    ret, msg = ctx.subscribe(batch, [SubType.QUOTE], subscribe_push=False)
+                except Exception as e:
+                    self.log(f"⚠️ 富途订阅异常: {str(e)[:120]}")
+                    self.close()
+                    return ok
+                if ret == RET_OK:
+                    now = time.monotonic()
+                    for c in batch:
+                        self.subs[c] = now
+                    ok.extend(batch)
+                    break
+                # 单只代码格式不支持（如部分北交所 BJ.920xxx）会拖垮整批，剔除后重试
+                m = re.search(r"code (\S+) is wrong", str(msg or ""))
+                if m and m.group(1) in batch:
+                    bad = m.group(1)
+                    self._blacklist.add(bad)
+                    batch.remove(bad)
+                    continue
                 self.log(f"⚠️ 富途订阅失败({len(batch)}只): {str(msg)[:120]}")
-                # 额度不足时逐批缩小仍失败就停止，避免刷屏
                 break
-            now = time.monotonic()
-            for c in batch:
-                self.subs[c] = now
-            ok.extend(batch)
         return ok
 
     def _unsubscribe(self, codes):
@@ -143,7 +155,8 @@ class FutuQuoteClient:
         遵守 60 秒退订冷却和 300 额度上限；返回已订阅代码集合。
         """
         from futu import RET_OK, SubType  # noqa: F401  (提前校验依赖)
-        target_set = sorted({to_futu(c) for c in target_codes if c and "." in str(c)})
+        target_set = sorted({to_futu(c) for c in target_codes
+                             if c and "." in str(c) and to_futu(c) not in self._blacklist})
         protect = {to_futu(c) for c in protected if c and "." in str(c)}
         # 受保护代码（持仓等）排最前，确保额度紧张时不被截断
         targets = [c for c in sorted(protect) if c in target_set] + \
