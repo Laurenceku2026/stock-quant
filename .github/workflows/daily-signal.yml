@@ -1,0 +1,28 @@
+name: Daily Buy Signal - WeChat Alert
+
+on:
+  schedule:
+    # 每天北京时间 18:00（UTC 10:00）运行，Tushare 日线 15:00-17:00 已更新完毕
+    - cron: '0 10 * * *'
+  workflow_dispatch:    # 支持手动触发测试
+
+jobs:
+  buy-signal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run daily stock signal screening
+        env:
+          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+        run: |
+          python scripts/daily_signal.py
