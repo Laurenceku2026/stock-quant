@@ -150,6 +150,26 @@ st.markdown("""
         background-color: #f8f9fa;
         border-radius: 0.5rem;
     }
+
+    [data-testid="stTabs"] [data-baseweb="tab-panel"] {
+        border: 1px solid var(--default-border-color, rgba(120,120,120,0.35));
+        border-radius: 0 0.6rem 0.6rem 0.6rem;
+        padding: 1.1rem 1.2rem;
+        margin-top: 0.35rem;
+        background-color: var(--background-secondary, transparent);
+    }
+    [data-testid="stTabs"] [data-baseweb="tab-list"] {
+        gap: 0.35rem;
+        border-bottom: none;
+    }
+    [data-testid="stTabs"] [data-baseweb="tab"] {
+        border: 1px solid var(--default-border-color, rgba(120,120,120,0.35));
+        border-radius: 0.5rem 0.5rem 0 0;
+        padding: 0.4rem 0.9rem;
+    }
+    [data-testid="stTabs"] [aria-selected="true"] {
+        border-bottom-color: transparent;
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -5440,27 +5460,30 @@ def render_user_screener():
 
     col_run, col_note = st.columns([1, 4], vertical_alignment="center")
     with col_run:
-        run_btn = st.button("🔍 开始选股", type="primary", key="scr_run_btn", use_container_width=True)
+        run_btn = guard_button("🔍 开始选股", type="primary", key="scr_run_btn", use_container_width=True)
     with col_note:
-        st.caption("日线数据 265 个交易日，首次筛选约需 1–2 分钟")
+        st.caption("专业版无限使用，免费用户可试用 30 次 · 日线 265 交易日，首次约 1–2 分钟")
 
     if run_btn:
-        with st.spinner("正在拉取热点板块与日线数据，按 5 条件筛选中..."):
-            try:
-                res, stats = run_user_screener(
-                    hot_days=hot_days, topn=topn, max_members=max_members,
-                    year_ma=year_ma, half_ma=half_ma, breakout_pct=breakout_pct,
-                    min_streak=min_streak, j_threshold=j_threshold,
-                    reduction_days=reduction_days,
-                    include_hot_sectors=inc_hot, include_leaders=inc_leader,
-                    include_ma=inc_ma, resonance_min=resonance_min,
-                    check_reduction=check_reduction,
-                )
-                st.session_state["scr_results"] = res
-                st.session_state["scr_stats"] = stats
-            except Exception as e:
-                st.session_state["scr_results"] = []
-                st.session_state["scr_stats"] = {"error": str(e)[:200]}
+        if not consume_free_trial(st.session_state.user_id, st.session_state.get("access_token")):
+            st.warning("免费 30 次已用完，请升级专业版")
+        else:
+            with st.spinner("正在拉取热点板块与日线数据，按 5 条件筛选中..."):
+                try:
+                    res, stats = run_user_screener(
+                        hot_days=hot_days, topn=topn, max_members=max_members,
+                        year_ma=year_ma, half_ma=half_ma, breakout_pct=breakout_pct,
+                        min_streak=min_streak, j_threshold=j_threshold,
+                        reduction_days=reduction_days,
+                        include_hot_sectors=inc_hot, include_leaders=inc_leader,
+                        include_ma=inc_ma, resonance_min=resonance_min,
+                        check_reduction=check_reduction,
+                    )
+                    st.session_state["scr_results"] = res
+                    st.session_state["scr_stats"] = stats
+                except Exception as e:
+                    st.session_state["scr_results"] = []
+                    st.session_state["scr_stats"] = {"error": str(e)[:200]}
 
     stats = st.session_state.get("scr_stats") or {}
     if stats.get("error"):
@@ -5505,36 +5528,53 @@ def render_user_screener():
 
 # ==================== 微信提醒绑定（用户自助，数据存 Supabase） ====================
 
+PUSH_TIME_LABELS = {
+    "09:00": "09:00 盘前（推荐）",
+    "08:30": "08:30 早盘前",
+    "18:00": "18:00 盘后",
+}
+
+
 def get_wechat_push_setting(user_id, access_token=None):
     """读取当前用户的微信提醒设置"""
+    default = {"sendkey": "", "enabled": True, "send_time": "09:00"}
     try:
         resp = supabase_request(
-            "GET", f"{PUSH_SETTINGS_TABLE}?user_id=eq.{encode_supabase_eq(str(user_id))}&select=sendkey,enabled,updated_at",
+            "GET", f"{PUSH_SETTINGS_TABLE}?user_id=eq.{encode_supabase_eq(str(user_id))}&select=*",
             use_secret=True,
         )
         if resp.status_code == 200:
             rows = resp.json() or []
-            return rows[0] if rows else {"sendkey": "", "enabled": True}
+            if rows:
+                r = dict(default)
+                r.update(rows[0])
+                if r.get("send_time") not in PUSH_TIME_LABELS:
+                    r["send_time"] = "09:00"
+                return r
     except Exception:
         pass
-    return {"sendkey": "", "enabled": True}
+    return default
 
 
-def save_wechat_push_setting(user_id, sendkey, enabled=True):
-    """保存用户 SendKey 与开关（upsert）"""
+def save_wechat_push_setting(user_id, sendkey, enabled=True, send_time="09:00"):
+    """保存用户 SendKey、开关与发送时间（upsert）"""
     try:
         payload = {
             "user_id": str(user_id),
             "sendkey": (sendkey or "").strip(),
             "enabled": bool(enabled),
+            "send_time": send_time if send_time in PUSH_TIME_LABELS else "09:00",
             "updated_at": datetime.now().isoformat(),
         }
         headers = get_supabase_headers(use_secret=True)
         headers["Prefer"] = "resolution=merge-duplicates,return=representation"
-        resp = requests.post(
-            f"{SUPABASE_URL}/rest/v1/{PUSH_SETTINGS_TABLE}?on_conflict=user_id",
-            headers=headers, json=payload,
-        )
+        url = f"{SUPABASE_URL}/rest/v1/{PUSH_SETTINGS_TABLE}?on_conflict=user_id"
+        resp = requests.post(url, headers=headers, json=payload)
+        if resp.status_code == 400 and "42703" in resp.text:
+            payload.pop("send_time")
+            resp = requests.post(url, headers=headers, json=payload)
+            if resp.status_code in (200, 201, 204):
+                return True, "已保存，但发送时间未生效；请在 Supabase 执行 ALTER TABLE 添加 send_time 列"
         if resp.status_code in (200, 201, 204):
             return True, "已保存"
         return False, f"保存失败({resp.status_code}): {resp.text[:120]}"
@@ -5543,10 +5583,10 @@ def save_wechat_push_setting(user_id, sendkey, enabled=True):
 
 
 def render_wechat_push_settings():
-    """侧栏/用户区：绑定 SendKey、测试推送、开关每日提醒"""
+    """左侧栏：输入 SendKey、选发送时间、测试推送、开关每日提醒"""
     st.markdown("#### 🔔 微信买点提醒")
-    st.caption("微信扫码关注「方糖 Connect」服务号 → 复制 SendKey 粘贴到下方，绑定一次即可每天自动收提醒")
-    st.markdown("[打开 Server酱 Turbo 获取 SendKey](https://sct.ftqq.com/sendkey)")
+    st.caption("微信扫码关注「方糖 Connect」→ 复制 SendKey 粘贴下方，绑定一次即自动推送")
+    st.markdown("[获取 SendKey（10秒）](https://sct.ftqq.com/sendkey)")
 
     if not st.session_state.get("authenticated"):
         if guard_button("🔐 登录后绑定微信提醒", key="wx_login_guard", use_container_width=True):
@@ -5556,32 +5596,44 @@ def render_wechat_push_settings():
     user_id = st.session_state.user_id
     setting = get_wechat_push_setting(user_id)
     sendkey = st.text_input(
-        "SendKey（SCT 开头）",
+        "微信 SendKey（SCT 开头）",
         value=setting.get("sendkey", ""),
         type="password",
         key="wx_sendkey_input",
-        placeholder="SCT...",
+        placeholder="SCT51219...",
     )
-    enabled = st.checkbox("开启每日 18:00 微信提醒", value=bool(setting.get("enabled", True)), key="wx_enabled")
+    time_options = list(PUSH_TIME_LABELS.values())
+    cur_idx = time_options.index(PUSH_TIME_LABELS.get(setting.get("send_time", "09:00"), time_options[0]))
+    time_label = st.selectbox(
+        "每日发送时间", time_options, index=cur_idx, key="wx_send_time",
+        help="09:00 盘前基于上一交易日收盘数据，赶在 9:15 集合竞价前；18:00 盘后基于当日收盘，用于次日",
+    )
+    send_time = next(k for k, v in PUSH_TIME_LABELS.items() if v == time_label)
+    enabled = st.checkbox("开启每日微信提醒", value=bool(setting.get("enabled", True)), key="wx_enabled")
 
     c1, c2 = st.columns(2)
     with c1:
-        if st.button("💾 保存", key="wx_save_btn", use_container_width=True):
-            ok, msg = save_wechat_push_setting(user_id, sendkey, enabled)
-            if ok:
-                st.success("✅ 已保存，每日收盘后自动推送")
+        if guard_button("💾 保存", key="wx_save_btn", use_container_width=True):
+            if not (sendkey or "").strip():
+                st.warning("请先填写 SendKey")
+            elif not consume_free_trial(user_id, st.session_state.get("access_token")):
+                st.warning("免费 30 次已用完，请升级专业版")
             else:
-                st.error(msg)
+                ok, msg = save_wechat_push_setting(user_id, sendkey, enabled, send_time)
+                if ok:
+                    st.success(f"✅ {msg}（{send_time} 推送）")
+                else:
+                    st.error(msg)
     with c2:
-        if st.button("📤 测试推送", key="wx_test_btn", use_container_width=True):
+        if guard_button("📤 测试推送", key="wx_test_btn", use_container_width=True):
             if not (sendkey or "").strip():
                 st.warning("请先填写 SendKey")
             else:
                 core = _load_signal_core()
-                ok, msg = core.send_wechat(sendkey.strip(), "✅A股买点提醒绑定成功", "测试消息送达，每日收盘后将自动推送符合5条件的买点股票。")
+                ok, msg = core.send_wechat(sendkey.strip(), "✅A股买点提醒绑定成功", f"测试消息送达，每日 {send_time} 将自动推送符合5条件的买点股票。")
                 if ok:
-                    st.success("✅ 测试消息已发送，请查看微信")
-                    save_wechat_push_setting(user_id, sendkey.strip(), enabled)
+                    st.success("✅ 测试已发送，请查看微信")
+                    save_wechat_push_setting(user_id, sendkey.strip(), enabled, send_time)
                 else:
                     st.error(f"推送失败：{msg}")
 
@@ -7869,8 +7921,7 @@ def render_sidebar():
                 _open_login_dialog()
             st.markdown("---")
         
-        with st.expander("🔔 微信买点提醒", expanded=False):
-            render_wechat_push_settings()
+        render_wechat_push_settings()
 
         st.markdown("---")
 

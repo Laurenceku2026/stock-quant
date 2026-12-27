@@ -2,12 +2,14 @@ name: Daily Buy Signal - WeChat Alert
 
 on:
   schedule:
-    # 每天北京时间 18:00（UTC 10:00）运行，Tushare 日线 15:00-17:00 已更新完毕
-    - cron: '0 10 * * *'
+    # 北京时间 = UTC+8，按用户自选的发送时间分组推送（每组只推给对应时间设置的用户）
+    - cron: '30 0 * * *'   # 北京 08:30
+    - cron: '0 1 * * *'    # 北京 09:00（默认盘前）
+    - cron: '0 10 * * *'   # 北京 18:00（盘后）
   workflow_dispatch:    # 支持手动触发测试
     inputs:
       mode:
-        description: '运行模式（normal=非交易日跳过；force_push=非交易日也推送；test_push=只发测试微信）'
+        description: '运行模式（normal=按当前时段推送；force_push=非交易日也推送给全部用户；test_push=只发测试微信）'
         required: false
         default: 'normal'
         type: choice
@@ -37,11 +39,21 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_STOCK_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_STOCK_SECRET_KEY }}
           RUN_MODE: ${{ github.event.inputs.mode || 'normal' }}
+          CRON: ${{ github.event.schedule }}
         run: |
+          case "$CRON" in
+            "30 0 * * *") SLOT="08:30" ;;
+            "0 1 * * *")  SLOT="09:00" ;;
+            "0 10 * * *") SLOT="18:00" ;;
+            *)            SLOT="" ;;
+          esac
+          echo "Run mode: $RUN_MODE | slot: ${SLOT:-all}"
           if [ "$RUN_MODE" = "test_push" ]; then
             python scripts/daily_signal.py --test-push
           elif [ "$RUN_MODE" = "force_push" ]; then
             python scripts/daily_signal.py --force-push
+          elif [ -n "$SLOT" ]; then
+            python scripts/daily_signal.py --slot "$SLOT"
           else
-            python scripts/daily_signal.py
+            python scripts/daily_signal.py --slot "09:00"
           fi

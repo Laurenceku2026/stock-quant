@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import sys
+import urllib.error
 import urllib.request
 from datetime import datetime
 
@@ -36,11 +37,12 @@ SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY", "").strip()
 log = core.log
 
 
-def fetch_subscribed_sendkeys():
-    """从 Supabase 读取所有开启微信提醒的用户 SendKey，失败时优雅降级"""
+def fetch_subscribed_sendkeys(slot=None):
+    """从 Supabase 读取指定发送时间组内开启提醒的用户 SendKey，失败时优雅降级"""
     keys = []
     if SUPABASE_URL and SUPABASE_SECRET_KEY:
-        url = f"{SUPABASE_URL}/rest/v1/user_wechat_push?enabled=eq.true&sendkey=neq.&select=sendkey"
+        base = f"{SUPABASE_URL}/rest/v1/user_wechat_push?enabled=eq.true&sendkey=neq."
+        url = base + (f"&send_time=eq.{slot}" if slot else "") + "&select=sendkey"
         headers = {
             "apikey": SUPABASE_SECRET_KEY,
             "Authorization": f"Bearer {SUPABASE_SECRET_KEY}",
@@ -50,14 +52,25 @@ def fetch_subscribed_sendkeys():
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=20) as resp:
                 rows = json.load(resp)
-            for r in rows or []:
-                k = (r.get("sendkey") or "").strip()
-                if k:
-                    keys.append(k)
-            log(f"Supabase 已绑定微信提醒用户: {len(keys)} 位")
+            log(f"Supabase [{slot or '全部时间'}] 已绑定微信提醒用户: {len(rows or [])} 位")
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="ignore")
+            if slot and "42703" in body:
+                req = urllib.request.Request(base + "&select=sendkey", headers=headers)
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    rows = json.load(resp)
+                log("⚠️ 表缺少 send_time 列，已按全部用户推送；请执行 ALTER TABLE 添加该列")
+            else:
+                rows = []
+                log(f"⚠️ 读取 Supabase 用户推送设置失败（请确认已执行建表SQL）: {body[:100]}")
         except Exception as e:
-            log(f"⚠️ 读取 Supabase 用户推送设置失败（请确认已执行建表SQL）: {str(e)[:100]}")
-    if ADMIN_SENDKEY:
+            rows = []
+            log(f"⚠️ 读取 Supabase 用户推送设置失败: {str(e)[:100]}")
+        for r in rows or []:
+            k = (r.get("sendkey") or "").strip()
+            if k:
+                keys.append(k)
+    if ADMIN_SENDKEY and (not slot or slot == "09:00"):
         keys.append(ADMIN_SENDKEY)
     return list(dict.fromkeys(keys))
 
@@ -68,6 +81,7 @@ def main():
     parser.add_argument("--days", type=int, default=core.HISTORY_TRADING_DAYS, help="历史交易日窗口（测试用）")
     parser.add_argument("--force-push", action="store_true", help="非交易日也强制推送（手动测试用）")
     parser.add_argument("--test-push", action="store_true", help="只发一条测试微信给已绑定用户，不跑筛选")
+    parser.add_argument("--slot", default="", help="只推送指定发送时间组，如 09:00 / 08:30 / 18:00")
     args = parser.parse_args()
 
     if not TOKEN:
@@ -76,10 +90,10 @@ def main():
     core.set_token(TOKEN)
 
     log("=" * 56)
-    log(f"每日买点筛选开始 | {datetime.now(core.BEIJING_TZ).strftime('%Y-%m-%d %H:%M')} | dry_run={args.dry_run}")
+    log(f"每日买点筛选开始 | {datetime.now(core.BEIJING_TZ).strftime('%Y-%m-%d %H:%M')} | slot={args.slot or '全部'} | dry_run={args.dry_run}")
     log("=" * 56)
 
-    sendkeys = fetch_subscribed_sendkeys()
+    sendkeys = fetch_subscribed_sendkeys(args.slot)
     if args.test_push:
         if args.dry_run:
             log(f"dry-run: 将向 {len(sendkeys)} 个 SendKey 发送测试消息")
