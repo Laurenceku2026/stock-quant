@@ -7959,46 +7959,30 @@ def render_admin_panel():
 def render_sidebar():
     """渲染侧边栏"""
     with st.sidebar:
+        # 1) 标题
         st.markdown("## 📊 AI量化股票系统")
         st.markdown("---")
-        # 连接状态：显示"数据是否真的可用"，而非仅 SDK 是否导入
-        st.markdown("**🔌 连接状态**")
-        st.caption("（探测真实接口，非仅看SDK）")
-        try:
-            _ds = probe_data_status()
-        except Exception:
-            _ds = {"tushare": TUSHARE_AVAILABLE, "realtime": False, "gm": GM_AVAILABLE}
 
-        st.markdown("🟢 数据正常" if _ds["tushare"] else "🔴 Tushare数据不可用")
-        st.markdown("🟢 实时行情" if _ds["realtime"] else "🟡 实时行情不可用(用日线)")
-        st.markdown("🟢 掘金已连接" if _ds["gm"] else "🟡 掘金未连接(仅影响一键下单)")
-        if not _ds["tushare"] and not TUSHARE_TOKEN:
-            st.caption("⚠️ 云端未配置 TUSHARE_TOKEN，请在 Streamlit Secrets 添加")
-        elif not _ds["tushare"]:
-            st.caption("⚠️ Token 已配置但接口取数失败，检查积分/网络")
-
-        st.markdown("---")
-
-        
+        # 2) 登录用户 / 访客入口
         if st.session_state.authenticated and not st.session_state.admin_mode:
             user_email = st.session_state.user_email
             username = user_email.split('@')[0] if user_email else user_email
             user_id = st.session_state.user_id
             access_token = st.session_state.get("access_token")
-            
+
             profile = get_user_profile(user_id, access_token)
-            
+
             tier = profile.get("subscription_tier", "free")
             remaining = profile.get("free_trials_remaining", 0)
-            
+
             try:
                 remaining = int(remaining) if remaining else 0
             except (ValueError, TypeError):
                 remaining = 0
-            
+
             tier_display = "💎 专业版" if tier == "pro" else "🔒 免费版"
             remaining_display = "∞" if remaining == -1 else str(remaining)
-            
+
             st.markdown(f"""
             <div class="sidebar-user-info">
                 <strong>👤 {username}</strong><br>
@@ -8006,41 +7990,59 @@ def render_sidebar():
                 🎫 {t()['remaining']}: {remaining_display}
             </div>
             """, unsafe_allow_html=True)
-            
+
             if tier == "free":
                 if st.button("💎 " + t()["upgrade"], key="sidebar_upgrade", use_container_width=True):
                     st.session_state.show_paywall = True
                     st.rerun()
-            
-            st.markdown("---")
         elif not st.session_state.get("admin_mode"):
-            # 游客：提示可免登录浏览，并提供主动登录入口
             st.markdown('<div class="sidebar-user-info"><strong>👤 访客模式</strong><br>免登录浏览公开数据</div>', unsafe_allow_html=True)
             if st.button("🔐 登录 / 注册", key="sidebar_guest_login", use_container_width=True):
                 _open_login_dialog()
-            st.markdown("---")
-        
-        render_wechat_push_settings()
-
         st.markdown("---")
 
+        # 3) 连接状态（默认折起）
+        with st.expander("🔌 连接状态", expanded=False):
+            st.caption("（探测真实接口，非仅看SDK）")
+            try:
+                _ds = probe_data_status()
+            except Exception:
+                _ds = {"tushare": TUSHARE_AVAILABLE, "realtime": False, "gm": GM_AVAILABLE}
+
+            st.markdown("🟢 数据正常" if _ds["tushare"] else "🔴 Tushare数据不可用")
+            st.markdown("🟢 实时行情" if _ds["realtime"] else "🟡 实时行情不可用(用日线)")
+            st.markdown("🟢 掘金已连接" if _ds["gm"] else "🟡 掘金未连接(仅影响一键下单)")
+            if not _ds["tushare"] and not TUSHARE_TOKEN:
+                st.caption("⚠️ 云端未配置 TUSHARE_TOKEN，请在 Streamlit Secrets 添加")
+            elif not _ds["tushare"]:
+                st.caption("⚠️ Token 已配置但接口取数失败，检查积分/网络")
+        st.markdown("---")
+
+        # 4) 关于系统
+        with st.expander(t()["about_header"], expanded=True):
+            st.markdown(t()["about_text"])
+
+        # 5) 快速指南（默认折起）
+        with st.expander(t()["guide_header"], expanded=False):
+            st.markdown(t()["guide_text"])
+        st.markdown("---")
+
+        # 6) 市场选择
         st.markdown("### 🌍 市场选择")
         market = st.selectbox("选择市场", MARKET_OPTIONS, index=0, key="market_selector", label_visibility="collapsed")
         if market != st.session_state.get("market", "A股"):
             st.session_state.market = market
             st.rerun()
-        
         st.markdown("---")
-        
-        with st.expander(t()["about_header"], expanded=True):
-            st.markdown(t()["about_text"])
-        
-        with st.expander(t()["guide_header"], expanded=False):
-            st.markdown(t()["guide_text"])
-        
-        with st.expander(t()["contact_header"], expanded=False):
+
+        # 7) 微信买点提醒
+        render_wechat_push_settings()
+        st.markdown("---")
+
+        # 8) 联系我们（默认展开，可折起）
+        with st.expander(t()["contact_header"], expanded=True):
             st.markdown(t()["contact_email"])
-        
+
         st.markdown("---")
         st.caption("v4.0 | TechLife")
         st.caption("数据: Tushare | 交易: 掘金 | 支付: Stripe")
