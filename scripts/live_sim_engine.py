@@ -172,6 +172,7 @@ def get_futu_quotes(tushare_codes):
                 log(f"⚠️ 富途订阅失败: {_}")
                 return {}
             _SUBSCRIBED.update(new_codes)
+            time.sleep(0.8)  # 富途订阅异步生效，稍等再取快照
         ret, df = ctx.get_stock_quote(sorted(set(codes)))
         if ret != RET_OK or df is None or len(df) == 0:
             return {}

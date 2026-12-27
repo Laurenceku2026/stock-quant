@@ -106,6 +106,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory={REMOTE_DIR}
 EnvironmentFile={REMOTE_DIR}/.env
+Environment=HOME=/root
 ExecStart={VENV_PY} {REMOTE_DIR}/live_sim_engine.py
 Restart=always
 RestartSec=15
