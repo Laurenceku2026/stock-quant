@@ -5767,21 +5767,55 @@ def render_live_sim():
     st.markdown("🟢 **ECS 引擎在线**（最近扫描：" + str(last_scan)[11:19] + "）" if online else "🟡 **引擎待机 / 非交易时段**（交易时段 09:30–11:30、13:00–15:00 自动扫描）")
 
     screen_kwargs, sim_kwargs = render_sim_params("live", screen_expanded=False, risk_expanded=True, defaults=defaults)
-    enabled = st.checkbox("开启实时监控自动买卖", value=bool(acc.get("enabled", False)), key="live_sim_enabled")
 
-    c1, c2, c3 = st.columns(3)
+    # 模拟盘启停状态：预设不启动，单一操作入口，避免勾选框与按钮语义重复
+    is_running = bool(acc.get("enabled", False))
+    if is_running:
+        st.success("🟢 **模拟盘已启动**：ECS 引擎盘中每 30 秒自动扫描并买卖")
+    else:
+        st.info("⚪ **模拟盘未启动（预设）**：设置好参数后点「▶️ 启动模拟盘」开始自动买卖")
+
+    def _live_save(enabled_flag):
+        merged = {**screen_kwargs, **sim_kwargs}
+        return _sim_save_account(user_id, sim_kwargs["start_cash"], merged, enabled_flag)
+
+    c1, c2, c3, c4 = st.columns(4)
     with c1:
-        if guard_button("💾 保存并启动/暂停", type="primary", key="live_sim_save", use_container_width=True):
-            merged = {**screen_kwargs, **sim_kwargs}
-            resp = _sim_save_account(user_id, sim_kwargs["start_cash"], merged, enabled)
-            if resp.status_code in (200, 201, 204):
-                st.success("✅ 已保存，ECS 引擎将按新参数自动执行")
-            else:
-                st.error(f"保存失败：{resp.text[:150]}")
+        if is_running:
+            if guard_button("💾 更新参数", type="primary", key="live_sim_save", use_container_width=True):
+                resp = _live_save(True)
+                if resp.status_code in (200, 201, 204):
+                    st.success("✅ 参数已更新，ECS 引擎继续按新参数执行")
+                else:
+                    st.error(f"保存失败：{resp.text[:150]}")
+        else:
+            if guard_button("▶️ 启动模拟盘", type="primary", key="live_sim_start", use_container_width=True):
+                resp = _live_save(True)
+                if resp.status_code in (200, 201, 204):
+                    st.success("✅ 模拟盘已启动，ECS 引擎将在交易时段自动买卖")
+                    st.rerun()
+                else:
+                    st.error(f"启动失败：{resp.text[:150]}")
     with c2:
+        if is_running:
+            if guard_button("⏸ 暂停模拟盘", key="live_sim_pause", use_container_width=True):
+                resp = _live_save(False)
+                if resp.status_code in (200, 201, 204):
+                    st.success("✅ 模拟盘已暂停，ECS 引擎停止自动买卖")
+                    st.rerun()
+                else:
+                    st.error(f"暂停失败：{resp.text[:150]}")
+        else:
+            if guard_button("💾 仅保存参数", key="live_sim_save_only", use_container_width=True):
+                resp = _live_save(False)
+                if resp.status_code in (200, 201, 204):
+                    st.success("✅ 参数已保存，模拟盘保持未启动")
+                else:
+                    st.error(f"保存失败：{resp.text[:150]}")
+    with c3:
         if guard_button("🔄 刷新账户", key="live_sim_refresh", use_container_width=True):
             st.rerun()
-    with c3:
+    with c4:
         if guard_button("♻️ 重置为起始资金", key="live_sim_reset", use_container_width=True):
             _sim_reset_account(user_id, sim_kwargs["start_cash"])
             st.success("✅ 已清空持仓/成交/净值，账户重置")
