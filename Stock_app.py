@@ -5312,8 +5312,282 @@ def get_finance_news(limit: int = 10) -> List[Dict]:
     return []
 
 
+# ==================== 用户选股（5条件 + 自定义参数，与每日提醒共用核心） ====================
+
+PUSH_SETTINGS_TABLE = "user_wechat_push"
+
+
+def _load_signal_core():
+    """加载与 GitHub Actions 共用的筛选核心"""
+    import os, sys
+    root = os.path.dirname(os.path.abspath(__file__))
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    scripts_dir = os.path.join(root, "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import signal_core as core
+    core.set_token(TUSHARE_TOKEN)
+    return core
+
+
+def run_user_screener(
+    *,
+    hot_days=3,
+    topn=15,
+    max_members=30,
+    year_ma=250,
+    half_ma=120,
+    breakout_pct=3.0,
+    min_streak=3,
+    j_threshold=80,
+    reduction_days=180,
+    include_hot_sectors=True,
+    include_leaders=True,
+    include_ma=True,
+    resonance_min=0,
+    check_reduction=True,
+):
+    """执行用户自定义选股，返回 (results, stats)"""
+    core = _load_signal_core()
+    trade_days = core.get_trade_days()
+    if len(trade_days) < max(year_ma + 15, 100):
+        return [], {"error": f"交易日不足（仅 {len(trade_days)} 天）"}
+    buy_date = trade_days[-1]
+
+    resonance_sectors = None
+    if resonance_min > 0:
+        try:
+            true_hot = get_true_hot_sectors(limit=300)
+            resonance_sectors = {str(r.get("name", "")): int(r.get("resonance", 0)) for r in true_hot}
+        except Exception:
+            resonance_sectors = None
+
+    if not (include_hot_sectors or include_leaders or include_ma):
+        return [], {"error": "请至少勾选一种候选范围"}
+
+    pool = core.build_candidate_pool(
+        trade_days,
+        topn=topn,
+        max_members=max_members,
+        lookback_days=hot_days,
+        include_hot_sectors=include_hot_sectors,
+        include_leaders=include_leaders,
+        include_ma=include_ma,
+        resonance_min=resonance_min,
+        resonance_sectors=resonance_sectors,
+    )
+    if not pool:
+        return [], {"error": "候选池为空，请检查 Tushare 数据或放宽参数"}
+
+    hist_days = max(core.HISTORY_TRADING_DAYS, year_ma + 15)
+    hist = core.fetch_history(trade_days, pool, hist_days)
+    reduction_codes = (
+        core.get_reduction_codes(buy_date, lookback_days=reduction_days)
+        if check_reduction else set()
+    )
+    results = core.screen(
+        hist, pool, reduction_codes,
+        year_ma=year_ma,
+        half_ma=half_ma,
+        breakout_near_pct=breakout_pct / 100.0,
+        min_streak=min_streak,
+        j_threshold=j_threshold,
+        check_reduction=check_reduction,
+    )
+    stats = {
+        "buy_date": buy_date,
+        "pool": len(pool),
+        "reduction": len(reduction_codes),
+        "resonance_sectors": len(resonance_sectors) if resonance_sectors else 0,
+    }
+    return results, stats
+
+
+def render_user_screener():
+    """用户选股：5条件参数可输入，预设每日提醒默认值；支持热点板块/龙头股/短中长共振"""
+    st.markdown("#### 🎯 用户选股（5条件自定义筛选）")
+    st.caption("预设为每日微信提醒的 5 个条件，可自由调整参数；筛选结果与每日自动提醒共用同一套逻辑")
+
+    with st.expander("⚙️ 选股参数（点击展开/收起）", expanded=True):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            hot_days = st.number_input("热点回溯交易日", 1, 10, 3, key="scr_hot_days")
+            topn = st.number_input("每日热点板块 TOP N", 5, 50, 15, key="scr_topn")
+            max_members = st.number_input("每板块成分股上限", 5, 100, 30, key="scr_max_members")
+        with c2:
+            year_ma = st.number_input("年线 MA 天数", 100, 500, 250, key="scr_year_ma")
+            half_ma = st.number_input("半年线 MA 天数", 30, 250, 120, key="scr_half_ma")
+            breakout_pct = st.number_input("面临突破阈值(%)", 0.5, 10.0, 3.0, 0.5, key="scr_breakout")
+        with c3:
+            min_streak = st.number_input("MACD红柱连续天数", 1, 10, 3, key="scr_macd_streak")
+            j_threshold = st.number_input("KDJ J 上限", 20, 100, 80, key="scr_j_th")
+            reduction_days = st.number_input("无减持回溯天数", 30, 365, 180, key="scr_red_days")
+
+        b1, b2, b3, b4 = st.columns(4)
+        with b1:
+            inc_hot = st.checkbox("基于热点板块成分股", True, key="scr_inc_hot")
+        with b2:
+            inc_leader = st.checkbox("基于热点板块龙头股", True, key="scr_inc_leader")
+        with b3:
+            inc_ma = st.checkbox("含并购题材", True, key="scr_inc_ma")
+        with b4:
+            use_res = st.checkbox("短中长共振", False, key="scr_use_res")
+        resonance_min = 0
+        if use_res:
+            resonance_min = st.slider("最少共振周期数（满分4）", 2, 4, 3, key="scr_res_min")
+        check_reduction = st.checkbox("排除近半年内股东减持", True, key="scr_chk_reduction")
+
+    col_run, col_note = st.columns([1, 4], vertical_alignment="center")
+    with col_run:
+        run_btn = st.button("🔍 开始选股", type="primary", key="scr_run_btn", use_container_width=True)
+    with col_note:
+        st.caption("日线数据 265 个交易日，首次筛选约需 1–2 分钟")
+
+    if run_btn:
+        with st.spinner("正在拉取热点板块与日线数据，按 5 条件筛选中..."):
+            try:
+                res, stats = run_user_screener(
+                    hot_days=hot_days, topn=topn, max_members=max_members,
+                    year_ma=year_ma, half_ma=half_ma, breakout_pct=breakout_pct,
+                    min_streak=min_streak, j_threshold=j_threshold,
+                    reduction_days=reduction_days,
+                    include_hot_sectors=inc_hot, include_leaders=inc_leader,
+                    include_ma=inc_ma, resonance_min=resonance_min,
+                    check_reduction=check_reduction,
+                )
+                st.session_state["scr_results"] = res
+                st.session_state["scr_stats"] = stats
+            except Exception as e:
+                st.session_state["scr_results"] = []
+                st.session_state["scr_stats"] = {"error": str(e)[:200]}
+
+    stats = st.session_state.get("scr_stats") or {}
+    if stats.get("error"):
+        st.warning(f"选股未完成：{stats['error']}")
+        return
+    if not st.session_state.get("scr_results") and not stats:
+        return
+
+    results = st.session_state.get("scr_results") or []
+    if stats:
+        st.caption(
+            f"📅 信号交易日 {stats.get('buy_date','-')} | 候选池 {stats.get('pool',0)} 只 | "
+            f"排除减持 {stats.get('reduction',0)} 只 | 全部条件满足 {len(results)} 只"
+        )
+    if not results:
+        st.info("当前参数下无符合全部条件的股票，可放宽参数后重试。")
+        return
+
+    df = pd.DataFrame([{
+        "代码": r["code"], "名称": r["name"], "收盘价": round(r["close"], 2),
+        "均线信号": r["ma_desc"], "MACD红柱天数": r["macd_streak"],
+        "KDJ J": round(r["j"], 1), "来源": r["source"],
+    } for r in results])
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+    st.caption("➕ 关注写入推荐股票池（需登录）；每日 18:00 自动筛选并推送到已绑定微信")
+    for i, r in enumerate(results[:10]):
+        c1, c2 = st.columns([5, 1], vertical_alignment="center")
+        with c1:
+            st.markdown(f"**{i+1}. {r['name']}（{r['code']}）** ¥{r['close']:.2f} · {r['ma_desc']} · 红柱{r['macd_streak']}日 · J={r['j']:.1f} · {r['source']}")
+        with c2:
+            if guard_button("➕关注", key=f"scr_add_{i}_{r['code']}", use_container_width=True):
+                ok, msg = add_to_recommended_pool(
+                    st.session_state.user_id, r["code"], r["name"], source="screener",
+                    access_token=st.session_state.get("access_token"),
+                )
+                if ok:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+
+
+# ==================== 微信提醒绑定（用户自助，数据存 Supabase） ====================
+
+def get_wechat_push_setting(user_id, access_token=None):
+    """读取当前用户的微信提醒设置"""
+    try:
+        resp = supabase_request(
+            "GET", f"{PUSH_SETTINGS_TABLE}?user_id=eq.{encode_supabase_eq(str(user_id))}&select=sendkey,enabled,updated_at",
+            use_secret=True,
+        )
+        if resp.status_code == 200:
+            rows = resp.json() or []
+            return rows[0] if rows else {"sendkey": "", "enabled": True}
+    except Exception:
+        pass
+    return {"sendkey": "", "enabled": True}
+
+
+def save_wechat_push_setting(user_id, sendkey, enabled=True):
+    """保存用户 SendKey 与开关（upsert）"""
+    try:
+        payload = {
+            "user_id": str(user_id),
+            "sendkey": (sendkey or "").strip(),
+            "enabled": bool(enabled),
+            "updated_at": datetime.now().isoformat(),
+        }
+        headers = get_supabase_headers(use_secret=True)
+        headers["Prefer"] = "resolution=merge-duplicates,return=representation"
+        resp = requests.post(
+            f"{SUPABASE_URL}/rest/v1/{PUSH_SETTINGS_TABLE}?on_conflict=user_id",
+            headers=headers, json=payload,
+        )
+        if resp.status_code in (200, 201, 204):
+            return True, "已保存"
+        return False, f"保存失败({resp.status_code}): {resp.text[:120]}"
+    except Exception as e:
+        return False, str(e)[:120]
+
+
+def render_wechat_push_settings():
+    """侧栏/用户区：绑定 SendKey、测试推送、开关每日提醒"""
+    st.markdown("#### 🔔 微信买点提醒")
+    st.caption("微信扫码关注「方糖 Connect」服务号 → 复制 SendKey 粘贴到下方，绑定一次即可每天自动收提醒")
+    st.markdown("[打开 Server酱 Turbo 获取 SendKey](https://sct.ftqq.com/sendkey)")
+
+    if not st.session_state.get("authenticated"):
+        if guard_button("🔐 登录后绑定微信提醒", key="wx_login_guard", use_container_width=True):
+            pass
+        return
+
+    user_id = st.session_state.user_id
+    setting = get_wechat_push_setting(user_id)
+    sendkey = st.text_input(
+        "SendKey（SCT 开头）",
+        value=setting.get("sendkey", ""),
+        type="password",
+        key="wx_sendkey_input",
+        placeholder="SCT...",
+    )
+    enabled = st.checkbox("开启每日 18:00 微信提醒", value=bool(setting.get("enabled", True)), key="wx_enabled")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("💾 保存", key="wx_save_btn", use_container_width=True):
+            ok, msg = save_wechat_push_setting(user_id, sendkey, enabled)
+            if ok:
+                st.success("✅ 已保存，每日收盘后自动推送")
+            else:
+                st.error(msg)
+    with c2:
+        if st.button("📤 测试推送", key="wx_test_btn", use_container_width=True):
+            if not (sendkey or "").strip():
+                st.warning("请先填写 SendKey")
+            else:
+                core = _load_signal_core()
+                ok, msg = core.send_wechat(sendkey.strip(), "✅A股买点提醒绑定成功", "测试消息送达，每日收盘后将自动推送符合5条件的买点股票。")
+                if ok:
+                    st.success("✅ 测试消息已发送，请查看微信")
+                    save_wechat_push_setting(user_id, sendkey.strip(), enabled)
+                else:
+                    st.error(f"推送失败：{msg}")
+
+
 def render_finance_news():
-    """市场简报下方：10大重点财经新闻"""
+    """十大重点财经新闻 Tab"""
     st.markdown("#### 📰 十大重点财经新闻")
     st.caption("聚焦美联储/加息、关税、贸易战与中美最新政策 · 来源 Google News 聚合，点击标题跳转原文 · 每 30 分钟更新")
     with st.spinner("正在获取最新财经新闻..."):
@@ -7595,6 +7869,11 @@ def render_sidebar():
                 _open_login_dialog()
             st.markdown("---")
         
+        with st.expander("🔔 微信买点提醒", expanded=False):
+            render_wechat_push_settings()
+
+        st.markdown("---")
+
         st.markdown("### 🌍 市场选择")
         market = st.selectbox("选择市场", MARKET_OPTIONS, index=0, key="market_selector", label_visibility="collapsed")
         if market != st.session_state.get("market", "A股"):
@@ -7699,12 +7978,7 @@ def render_main_app():
             st.caption(f"📋 剩余免费次数: {remaining} | 升级专业版后无限使用")
     
     st.markdown("---")
-    
-    # 最顶部：10大重点财经新闻
-    with st.container():
-        render_finance_news()
-        st.markdown("---")
-    
+
     with st.spinner("加载数据中..."):
         if TUSHARE_AVAILABLE and not STOCK_NAME_CACHE:
             load_stock_name_cache()
@@ -7713,32 +7987,39 @@ def render_main_app():
             st.session_state.sector_cache_loaded = True
         # 初始化各模块权重
         init_all_module_weights()
-    
-    # 模块1：市场简报
-    with st.container():
+
+    # 主页面分 5 个 Tab
+    tab_news, tab_brief, tab_pool, tab_analysis, tab_backtest = st.tabs([
+        "📰 十大重点财经新闻",
+        "📊 市场简报",
+        "⭐ 推荐股票池 / 用户选股",
+        "🔍 个股分析 / 实操信号",
+        "🧪 回测功能",
+    ])
+
+    with tab_news:
+        render_finance_news()
+
+    with tab_brief:
         render_market_brief()
-        st.markdown("---")
-    
-    # 模块2：推荐股票池
-    with st.container():
-        render_recommended_pool()
-        st.markdown("---")
-    
-    # 模块3：个股分析
-    with st.container():
-        render_stock_analysis()
-        st.markdown("---")
-    
-    # 模块4：回测功能
-    with st.container():
+
+    with tab_pool:
+        sub_pool, sub_screener = st.tabs(["⭐ 推荐股票池", "🎯 用户选股"])
+        with sub_pool:
+            render_recommended_pool()
+        with sub_screener:
+            render_user_screener()
+
+    with tab_analysis:
+        sub_stock, sub_signals = st.tabs(["🔍 个股分析", "⚡ 实操信号"])
+        with sub_stock:
+            render_stock_analysis()
+        with sub_signals:
+            render_live_signals()
+
+    with tab_backtest:
         render_backtest()
-        st.markdown("---")
-    
-    # 模块5：实操信号
-    with st.container():
-        render_live_signals()
-        st.markdown("---")
-    
+
     st.caption("⚠️ 本系统仅供学术研究和娱乐参考。股市有风险，投资需谨慎。所有AI建议不构成投资建议。")
 
 

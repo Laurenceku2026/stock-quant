@@ -5,6 +5,16 @@ on:
     # 每天北京时间 18:00（UTC 10:00）运行，Tushare 日线 15:00-17:00 已更新完毕
     - cron: '0 10 * * *'
   workflow_dispatch:    # 支持手动触发测试
+    inputs:
+      mode:
+        description: '运行模式（normal=非交易日跳过；force_push=非交易日也推送；test_push=只发测试微信）'
+        required: false
+        default: 'normal'
+        type: choice
+        options:
+          - normal
+          - force_push
+          - test_push
 
 jobs:
   buy-signal:
@@ -24,5 +34,14 @@ jobs:
         env:
           TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_STOCK_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_STOCK_SECRET_KEY }}
+          RUN_MODE: ${{ github.event.inputs.mode || 'normal' }}
         run: |
-          python scripts/daily_signal.py
+          if [ "$RUN_MODE" = "test_push" ]; then
+            python scripts/daily_signal.py --test-push
+          elif [ "$RUN_MODE" = "force_push" ]; then
+            python scripts/daily_signal.py --force-push
+          else
+            python scripts/daily_signal.py
+          fi
