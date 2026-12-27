@@ -238,43 +238,46 @@ def refresh_daily_data(force=False, hist_compact=None):
     # 3) 全市场 265 日历史日线（紧凑 array('d')，按交易日历前向填充停牌日）
     dates = trade_days[-265:]
     date_idx = {d: i for i, d in enumerate(dates)}
-    by_code = {}
+    n_days = len(dates)
+    bars = {}
+    last_bar = {}
     fields = "ts_code,trade_date,open,high,low,close,vol"
 
     def _one_day(d):
         return d, core.tushare_call("daily", {"trade_date": d}, fields)
 
+    def _apply_day(i, rows):
+        """流式写入每日行情，避免把 265 天全市场 tuple 一次性堆在内存"""
+        seen = set()
+        for r in rows:
+            c = r.get("ts_code")
+            try:
+                close = float(r.get("close") or 0)
+                if close <= 0:
+                    continue
+                bar = array.array("d", (
+                    float(r.get("open") or close), float(r.get("high") or close),
+                    float(r.get("low") or close), close, float(r.get("vol") or 0),
+                ))
+            except (TypeError, ValueError):
+                continue
+            arr = bars.get(c)
+            if arr is None:
+                arr = array.array("d", [0.0]) * (n_days * 5)
+                if i > 0:
+                    arr[0:5 * i] = bar * i  # 上市前用首日价格占位，避免 0 值污染 KDJ
+                bars[c] = arr
+            arr[5 * i:5 * i + 5] = bar
+            last_bar[c] = bar
+            seen.add(c)
+        for c, bar in last_bar.items():
+            if c not in seen:  # 停牌日沿用最近有效价格，成交量置 0
+                bars[c][5 * i:5 * i + 5] = array.array("d", (bar[0], bar[1], bar[2], bar[3], 0.0))
+
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=12) as ex:
         for d, rows in ex.map(_one_day, dates):
-            i = date_idx[d]
-            for r in rows:
-                c = r.get("ts_code")
-                try:
-                    close = float(r.get("close") or 0)
-                    if close <= 0:
-                        continue
-                    bar = (float(r.get("open") or close), float(r.get("high") or close),
-                           float(r.get("low") or close), close, float(r.get("vol") or 0))
-                except (TypeError, ValueError):
-                    continue
-                by_code.setdefault(c, {})[i] = bar
-
-    bars = {}
-    n_days = len(dates)
-    for c, daymap in by_code.items():
-        first_i = min(daymap)
-        first_bar = daymap[first_i]
-        arr = array.array("d", [0.0]) * (n_days * 5)
-        last = first_bar
-        for i in range(n_days):
-            bar = daymap.get(i)
-            if bar is not None:
-                last = bar
-            elif i < first_i:
-                bar = first_bar  # 上市前用首日价格占位，避免 0 值污染 KDJ
-            arr[5 * i:5 * i + 5] = array.array("d", bar)
-        bars[c] = arr
+            _apply_day(date_idx[d], rows)
 
     compact = {"day": day, "last_trade_day": trade_days[-1], "dates": dates, "bars": bars}
     save_hist_compact(compact)
