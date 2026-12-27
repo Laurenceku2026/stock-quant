@@ -5616,7 +5616,7 @@ def _sim_params_defaults(user_id):
     if not user_id:
         return {}
     try:
-        rows = supabase_request("GET", f"sim_accounts?user_id=eq.{encode_supabase_eq(str(user_id))}&select=start_cash,params", use_secret=True)
+        rows = _sim_sb_get(f"sim_accounts?user_id=eq.{encode_supabase_eq(str(user_id))}&select=start_cash,params")
         if rows:
             p = dict(rows[0].get("params") or {})
             p["start_cash"] = rows[0].get("start_cash", 50000)
@@ -5700,7 +5700,19 @@ def render_sim_params(prefix="sim", *, screen_expanded=False, risk_expanded=True
 # ---- 实时模拟盘 Supabase 读写 ----
 
 def _sim_sb_get(path):
-    return supabase_request("GET", path, use_secret=True) or []
+    """GET Supabase 并解析为 list[dict]；supabase_request 返回 requests.Response"""
+    try:
+        resp = supabase_request("GET", path, use_secret=True)
+        if resp is None or not getattr(resp, "ok", False):
+            return []
+        data = resp.json()
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            return [data]
+        return []
+    except Exception:
+        return []
 
 
 def _sim_sb_upsert(table, data, on_conflict):
