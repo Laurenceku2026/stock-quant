@@ -393,10 +393,10 @@ TEXTS = {
         "unlimited": "无限",
         "upgrade": "升级专业版",
         "module1_title": "📊 市场简报",
-        "module2_title": "🎯 推荐股票池",
+        "module2_title": "⭐ 推荐股票池",
         "module3_title": "🔍 个股分析",
         "module4_title": "📈 回测功能",
-        "module5_title": "💡 实操信号",
+        "module5_title": "⚡ 实操信号",
         "refresh": "🔄 刷新",
         "add_stock": "➕ 手动添加",
         "analyze": "分析",
@@ -469,10 +469,10 @@ Let AI be your investment assistant.
         "unlimited": "Unlimited",
         "upgrade": "Upgrade to Pro",
         "module1_title": "📊 Market Brief",
-        "module2_title": "🎯 Recommended Pool",
+        "module2_title": "⭐ Recommended Pool",
         "module3_title": "🔍 Stock Analysis",
         "module4_title": "📈 Backtest",
-        "module5_title": "💡 Trading Signals",
+        "module5_title": "⚡ Trading Signals",
         "refresh": "🔄 Refresh",
         "add_stock": "➕ Add Stock",
         "analyze": "Analyze",
@@ -9001,12 +9001,12 @@ def render_main_app():
         # 初始化各模块权重
         init_all_module_weights()
 
-    # 主页面分 5 个 Tab
+    # 主页面分 6 个 Tab（顺序与用户确认一致）
     tab_news, tab_brief, tab_pool, tab_analysis, tab_backtest, tab_sim = st.tabs([
         "📰 十大重点财经新闻",
         "📊 市场简报",
-        "⭐ 推荐股票池 / 用户选股",
-        "🔍 个股分析 / 实操信号",
+        "⭐ 推荐股票池 / 🎯 用户选股",
+        "🔍 个股分析 / ⚡ 实操信号",
         "🧪 回测功能",
         "💼 实时模拟盘",
     ])
