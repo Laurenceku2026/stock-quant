@@ -6038,7 +6038,7 @@ def _sim_reset_account(user_id, start_cash):
 
 def render_live_sim():
     """实时监控子 Tab：ECS 常驻引擎盘中每 30 秒共享扫描，满足条件自动买卖"""
-    st.markdown("#### 🟢 实时模拟盘（ECS 自动买卖）")
+    st.markdown("### 🟢 实时模拟盘（ECS 自动买卖）")
     st.caption("富途实时热点+实时龙头、Tushare 日线双源融合 + 半年龙头短线买卖规则；ECS 每 30 秒共享一次行情与信号、批量执行多用户账户，盘中满足条件自动买卖，关掉网页后仍继续运行。")
     render_mainline_summary_panel(compact=True)
     render_futu_live_hot_panel(compact=True)
@@ -6171,7 +6171,7 @@ def render_live_sim():
 
 def render_backtest_sim():
     """历史回溯子 Tab：跑过去 N 个交易日，用于快速验证参数"""
-    st.markdown("#### 📈 历史回溯模拟")
+    st.markdown("### 📈 历史回溯模拟")
     st.caption("用与「用户选股 / 实时监控」完全相同的 5 条件 + 短线买卖规则回测过去 N 个交易日；信号用 T-1 收盘数据，买入按次日开盘，计入滑点/佣金/印花税")
     cfg = render_strategy_settings("back", screen_expanded=False, rules_expanded=True, risk_expanded=True, show_backtest_days=True)
     render_short_term_rules_panel(rules=cfg)
@@ -6239,12 +6239,8 @@ def render_backtest_sim():
 
 
 def render_simulator():
-    """模拟盘主入口：实时监控（ECS 自动买卖） + 历史回溯"""
-    sub_live, sub_back = st.tabs(["🟢 实时监控（ECS 自动买卖）", "📈 历史回溯模拟"])
-    with sub_live:
-        render_live_sim()
-    with sub_back:
-        render_backtest_sim()
+    """实时模拟盘主入口：ECS 自动买卖（历史回溯模拟已提为顶层同级 Tab）"""
+    render_live_sim()
 
 
 # ==================== 微信提醒绑定（用户自助，数据存 Supabase） ====================
@@ -7442,7 +7438,7 @@ def render_recommended_pool():
                     )
                 st.rerun()
         with col2:
-            st.caption("历史参数验证见「💼 实时模拟盘 → 📈 历史回溯模拟」，与选股/实操信号共用同一套主线与短线买卖规则。")
+            st.caption("历史参数验证见「📈 历史回溯模拟」，与选股/实操信号共用同一套主线与短线买卖规则。")
 
 
 # ==================== 模块3：个股分析 ====================
@@ -8993,14 +8989,15 @@ def render_main_app():
         # 初始化各模块权重
         init_all_module_weights()
 
-    # 主页面 7 个独立平铺 Tab（旧「🧪 回测功能」与主线/短线规则不一致，已收敛到「💼 实时模拟盘 → 📈 历史回溯模拟」）
-    tab_news, tab_brief, tab_pool, tab_screener, tab_analysis, tab_signals, tab_sim = st.tabs([
+    # 主页面 8 个独立平铺 Tab（「📈 历史回溯模拟」与「💼 实时模拟盘」同级；旧「🧪 回测功能」已下线）
+    tab_news, tab_brief, tab_pool, tab_screener, tab_analysis, tab_signals, tab_hist, tab_sim = st.tabs([
         "📰 十大重点财经新闻",
         "📊 市场简报",
         "⭐ 推荐股票池",
         "🎯 用户选股",
         "🔍 个股分析",
         "⚡ 实操信号",
+        "📈 历史回溯模拟",
         "💼 实时模拟盘",
     ])
 
@@ -9021,6 +9018,9 @@ def render_main_app():
 
     with tab_signals:
         render_live_signals()
+
+    with tab_hist:
+        render_backtest_sim()
 
     with tab_sim:
         render_simulator()
