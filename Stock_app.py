@@ -5678,7 +5678,7 @@ def render_short_term_rules_panel(results=None, rules=None):
         st.caption("短线规则开关关闭时仅按硬止损/止盈/到期执行；席位性质本次未获取，六维第5项按中性 1 分；交易逻辑推演，不构成投资建议。")
 
 
-def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=False, rules_expanded=False, risk_expanded=False, show_backtest_days=False):
+def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=False, rules_expanded=False, risk_expanded=False, show_backtest_days=False, show_fund_cost=True):
     """三处（用户选股 / 实时监控 / 历史回溯）统一策略设置：全部预设可输入，返回同一份参数字典"""
     d = {**STRATEGY_DEFAULTS, **(defaults or {})}
     with st.expander("⚙️ 选股参数（5条件 + 主线龙头，预设可改）", expanded=screen_expanded):
@@ -5737,25 +5737,38 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
         with c8:
             no_chase_zt = st.checkbox("已封涨停不追排板", bool(d["no_chase_zt"]), key=f"{prefix}_no_chase")
 
-    with st.expander("💰 资金与交易成本（预设可改）", expanded=risk_expanded):
-        c1, c2, c3, c4 = st.columns(4)
-        with c1:
-            start_cash = st.number_input("起始资金（元）", 1000.0, 10000000.0, float(d["start_cash"]), 1000.0, key=f"{prefix}_cash")
-            max_positions = st.number_input("最大持仓只数", 1, 20, int(d["max_positions"]), key=f"{prefix}_max_pos")
-        with c2:
-            position_pct = st.number_input("单票仓位上限(%)", 5.0, 100.0, float(d["position_pct"]) * 100, 1.0, key=f"{prefix}_pos_pct") / 100.0
-            max_new_per_day = st.number_input("每日最多新开仓", 1, 10, int(d["max_new_per_day"]), key=f"{prefix}_max_new")
-        with c3:
-            slippage_pct = st.number_input("单边滑点(‰)", 0.0, 10.0, float(d["slippage_pct"]) * 1000, 0.1, key=f"{prefix}_slip") / 1000.0
-            commission_rate = st.number_input("佣金(‰，最低5元)", 0.0, 5.0, float(d["commission_rate"]) * 1000, 0.05, key=f"{prefix}_comm") / 1000.0
-            stamp_tax_rate = st.number_input("卖出印花税(‰)", 0.0, 5.0, float(d["stamp_tax_rate"]) * 1000, 0.1, key=f"{prefix}_tax") / 1000.0
-        with c4:
-            buy_on = st.selectbox("买入价基准", ["next_open", "signal_close"],
-                                  index=0 if d.get("buy_on", "next_open") == "next_open" else 1,
-                                  format_func=lambda x: "次日开盘价" if x == "next_open" else "信号日收盘价",
-                                  key=f"{prefix}_buy_on")
-            t_plus_1 = st.checkbox("T+1 限制（A股）", bool(d["t_plus_1"]), key=f"{prefix}_tplus1")
-            sim_days = st.number_input("模拟交易日数", 10, 250, int(d["sim_days"]), key=f"{prefix}_days") if show_backtest_days else int(d["sim_days"])
+    if show_fund_cost:
+        with st.expander("💰 资金与交易成本（预设可改）", expanded=risk_expanded):
+            c1, c2, c3, c4 = st.columns(4)
+            with c1:
+                start_cash = st.number_input("起始资金（元）", 1000.0, 10000000.0, float(d["start_cash"]), 1000.0, key=f"{prefix}_cash")
+                max_positions = st.number_input("最大持仓只数", 1, 20, int(d["max_positions"]), key=f"{prefix}_max_pos")
+            with c2:
+                position_pct = st.number_input("单票仓位上限(%)", 5.0, 100.0, float(d["position_pct"]) * 100, 1.0, key=f"{prefix}_pos_pct") / 100.0
+                max_new_per_day = st.number_input("每日最多新开仓", 1, 10, int(d["max_new_per_day"]), key=f"{prefix}_max_new")
+            with c3:
+                slippage_pct = st.number_input("单边滑点(‰)", 0.0, 10.0, float(d["slippage_pct"]) * 1000, 0.1, key=f"{prefix}_slip") / 1000.0
+                commission_rate = st.number_input("佣金(‰，最低5元)", 0.0, 5.0, float(d["commission_rate"]) * 1000, 0.05, key=f"{prefix}_comm") / 1000.0
+                stamp_tax_rate = st.number_input("卖出印花税(‰)", 0.0, 5.0, float(d["stamp_tax_rate"]) * 1000, 0.1, key=f"{prefix}_tax") / 1000.0
+            with c4:
+                buy_on = st.selectbox("买入价基准", ["next_open", "signal_close"],
+                                      index=0 if d.get("buy_on", "next_open") == "next_open" else 1,
+                                      format_func=lambda x: "次日开盘价" if x == "next_open" else "信号日收盘价",
+                                      key=f"{prefix}_buy_on")
+                t_plus_1 = st.checkbox("T+1 限制（A股）", bool(d["t_plus_1"]), key=f"{prefix}_tplus1")
+                sim_days = st.number_input("模拟交易日数", 10, 250, int(d["sim_days"]), key=f"{prefix}_days") if show_backtest_days else int(d["sim_days"])
+    else:
+        # 用户选股不涉及资金与交易成本，沿用默认值，保证 cfg 结构一致
+        start_cash = float(d["start_cash"])
+        max_positions = int(d["max_positions"])
+        position_pct = float(d["position_pct"])
+        max_new_per_day = int(d["max_new_per_day"])
+        slippage_pct = float(d["slippage_pct"])
+        commission_rate = float(d["commission_rate"])
+        stamp_tax_rate = float(d["stamp_tax_rate"])
+        buy_on = d.get("buy_on", "next_open")
+        t_plus_1 = bool(d["t_plus_1"])
+        sim_days = int(d["sim_days"])
 
     cfg = {
         "hot_days": hot_days, "topn": topn, "max_members": max_members,
@@ -5806,7 +5819,9 @@ def render_user_screener():
     st.markdown("#### 🎯 用户选股（5条件自定义筛选）")
     st.caption("预设与「实时监控 / 历史回溯模拟」完全一致，均可自由输入；已融合富途实时热点 TOP15 与实时龙头股（双源）")
 
-    cfg = render_strategy_settings("scr", screen_expanded=True, rules_expanded=True, risk_expanded=False)
+    # 规则说明（默认折起）放在最上方，紧接着是可改的短线买卖规则参数；用户选股不涉及资金与交易成本
+    render_short_term_rules_panel(rules=st.session_state.get("scr_cfg"))
+    cfg = render_strategy_settings("scr", screen_expanded=True, rules_expanded=True, risk_expanded=False, show_fund_cost=False)
 
     col_run, col_note = st.columns([1, 4], vertical_alignment="center")
     with col_run:
@@ -5861,7 +5876,6 @@ def render_user_screener():
     } for r in results])
     st.dataframe(df, use_container_width=True, hide_index=True)
 
-    render_short_term_rules_panel(results, st.session_state.get("scr_cfg"))
     st.caption("➕ 关注写入推荐股票池（需登录）；每日定时由 ECS 准时推送十大财经新闻 + 市场主线 + 热点板块 + 10大龙头 + 选股结果")
     for i, r in enumerate(results[:10]):
         c1, c2 = st.columns([5, 1], vertical_alignment="center")
@@ -7329,6 +7343,8 @@ def render_recommended_pool():
         f"仓位 **{sent.get('position_band', '-')}** · 单票上限 **{sent.get('single_cap', '-')}**"
     )
     st.caption("来源：当日 10 大龙头（六维评分）+ 🎯 用户选股结果（5条件 + 只做主线龙头）+ 手动自选（仅用户自己添加，未添加则为空）；已移除系统固定预置与旧自动推荐。买点/卖点执行见「⚡ 实操信号」与「💼 实时模拟盘」。")
+    # 进入本 Tab 即可看到（默认折起），不放在页面最下方
+    render_short_term_rules_panel(rules=rules)
 
     col1, col2 = st.columns([3, 1], vertical_alignment="center")
     with col1:
@@ -7420,8 +7436,6 @@ def render_recommended_pool():
                     )
                 st.success(f"已将{len(manual)}只自选股移到回测池")
                 st.rerun()
-
-    render_short_term_rules_panel(rules=rules)
 
 
 # ==================== 模块3：个股分析 ====================
