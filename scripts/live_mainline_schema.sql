@@ -1,6 +1,7 @@
 -- 市场主线总结（ECS 富途/东财引擎写入，Streamlit App 只读）
 create table if not exists public.live_mainline (
   id integer primary key default 1,
+  date text,
   summary text not null default '',
   verdict text not null default '',
   sentiment jsonb not null default '{}'::jsonb,

@@ -58,8 +58,9 @@ def load_mainline():
 
 def save_mainline(data):
     """ECS 写入主线快照（单行 upsert）"""
+    # 注意：live_mainline 表无 date 列，日期由 updated_at 表示，避免 PostgREST PGRST204
     slim = {k: data.get(k) for k in (
-        "date", "verdict", "sentiment", "mainline", "hot_sectors",
+        "verdict", "sentiment", "mainline", "hot_sectors",
         "top10_leaders", "amount_top10", "pct_top10", "news", "zt_map", "updated_at"
     )}
     slim["id"] = 1

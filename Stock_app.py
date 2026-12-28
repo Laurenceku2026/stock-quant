@@ -5376,6 +5376,44 @@ def _load_signal_core():
     return core
 
 
+def get_mainline_scope():
+    """主线范围：市场主线 + 热点板块 TOP10 + 10大龙头 + 富途实时热点成分与龙头
+    返回 (allowed_sectors, allowed_codes)，供用户选股/实时监控/历史回溯共用
+    """
+    allowed = set()
+    codes = set()
+    try:
+        m = get_live_mainline()
+        ml = m.get("mainline") or {}
+        if ml.get("name"):
+            allowed.add(str(ml["name"]))
+        for k in ("mainline_names",):
+            for n in (m.get(k) or []):
+                allowed.add(str(n))
+        for s in (m.get("hot_sectors") or [])[:10]:
+            if s.get("name"):
+                allowed.add(str(s["name"]))
+        for r in (m.get("top10_leaders") or []):
+            if r.get("code"):
+                codes.add(str(r["code"]))
+            if r.get("sector"):
+                allowed.add(str(r["sector"]))
+    except Exception:
+        pass
+    try:
+        for sec in get_futu_live_hot():
+            if sec.get("sector_name"):
+                allowed.add(str(sec["sector_name"]))
+            if sec.get("leader_code"):
+                codes.add(str(sec["leader_code"]))
+            for mem in (sec.get("top_members") or []):
+                if mem.get("code"):
+                    codes.add(str(mem["code"]))
+    except Exception:
+        pass
+    return allowed, codes
+
+
 def run_user_screener(
     *,
     hot_days=3,
@@ -5393,7 +5431,7 @@ def run_user_screener(
     resonance_min=0,
     check_reduction=True,
     use_futu_live=True,
-    mainline_only=False,
+    mainline_only=True,
 ):
     """执行用户自定义选股，返回 (results, stats)"""
     core = _load_signal_core()
@@ -5458,19 +5496,8 @@ def run_user_screener(
             print(f"融合富途实时热点失败（降级为 Tushare 日线热点）: {e}")
 
     if mainline_only:
-        # 只保留市场主线 / 热点板块 / 10大龙头 / 富途实时龙头成分
-        m = get_live_mainline()
-        allowed = set(m.get("mainline_names") or []) | {
-            str(s.get("name") or "") for s in (m.get("hot_sectors") or [])[:10]
-        }
-        allowed_codes = {str(r.get("code") or "") for r in (m.get("top10_leaders") or [])}
-        try:
-            for sec in get_futu_live_hot():
-                allowed.add(str(sec.get("sector_name") or ""))
-                if sec.get("leader_code"):
-                    allowed_codes.add(str(sec["leader_code"]))
-        except Exception:
-            pass
+        # 只保留市场主线 / 热点板块 / 10大龙头 / 富途实时热点成分与龙头
+        allowed, allowed_codes = get_mainline_scope()
         pool = {
             c: e for c, e in pool.items()
             if (set(e.get("hot_sectors") or set()) & allowed)
@@ -5506,88 +5533,247 @@ def run_user_screener(
     return results, stats
 
 
-def render_short_term_rules_panel(results=None):
-    """短线买卖规则面板：六维打分 + 买点/卖点/止损/仓位纪律（与实时模拟盘共用）"""
+STRATEGY_DEFAULTS = {
+    # 选股 5 条件与候选范围（三处统一预设，用户可输入）
+    "hot_days": 3, "topn": 15, "max_members": 30,
+    "year_ma": 250, "half_ma": 120, "breakout_pct": 3.0,
+    "min_streak": 3, "j_threshold": 80, "reduction_days": 180,
+    "include_hot_sectors": True, "include_leaders": True, "include_ma": True,
+    "resonance_min": 0, "check_reduction": True, "mainline_only": True,
+    # 短线买卖规则（预设可输入）
+    "short_rules": True, "leader_core_score": 9,
+    "buy_min_open_pct": 3.0, "buy_max_broken": 1,
+    "buy_min_seal_ratio": 0.5, "buy_min_sector_zt": 2,
+    "sell_high_open_1_pct": 5.0, "sell_high_open_2_pct": 2.0,
+    "sell_turnover_pct": 15.0, "sell_stall_pct": 3.0, "sell_j_high": 100.0,
+    "risk_off": True, "no_chase_zt": True, "single_risk_pct": 3.0,
+    # 资金与风控
+    "start_cash": 50000.0, "sim_days": 60, "max_positions": 5,
+    "position_pct": 0.20, "max_new_per_day": 2, "max_hold_days": 20,
+    "stop_loss_pct": 0.05, "take_profit_pct": 0.20,
+    "buy_on": "next_open", "slippage_pct": 0.001,
+    "commission_rate": 0.00025, "min_commission": 5.0,
+    "stamp_tax_rate": 0.0005, "t_plus_1": True,
+    "_rule_version": 2,
+}
+
+
+def _fmt_sim_date(v):
+    """把 20261228 或 20261228 09:31:25 统一显示为带日期的中文可读格式"""
+    s = str(v or "").strip()
+    if not s:
+        return "-"
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    if len(s) >= 14 and s[:8].isdigit() and s[8] == " ":
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]} {s[9:19]}"
+    return s[11:19] if len(s) > 19 else s
+
+
+def _format_sim_table(rows, kind="positions"):
+    """隐藏 user_id 并美化持仓/成交表；buydate 带时间"""
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows).drop(columns=[c for c in ("user_id",) if c in df.columns])
+    if "buy_date" in df.columns:
+        df["buy_date"] = df["buy_date"].map(_fmt_sim_date)
+    if "sell_date" in df.columns:
+        df["sell_date"] = df["sell_date"].map(lambda v: "-" if not v else _fmt_sim_date(v))
+    if "created_at" in df.columns:
+        df["created_at"] = df["created_at"].map(_fmt_sim_date)
+    rename = {
+        "ts_code": "代码", "name": "名称", "shares": "股数",
+        "buy_price": "买入价", "buy_fee": "买入费", "buy_date": "买入时间",
+        "sell_date": "卖出时间", "sell_price": "卖出价", "pnl": "盈亏(元)",
+        "pnl_pct": "盈亏%", "hold_days": "持有天数", "reason": "原因/状态",
+        "source": "来源", "created_at": "记录时间", "trade_date": "日期",
+        "equity": "总资产", "cash": "现金", "positions": "持仓数",
+    }
+    df = df.rename(columns={k: v for k, v in rename.items() if k in df.columns})
+    if kind == "positions":
+        cols = ["代码", "名称", "股数", "买入价", "买入费", "买入时间", "来源"]
+        for c in cols:
+            if c not in df.columns:
+                df[c] = "-"
+        return df[cols]
+    cols = ["买入时间", "卖出时间", "代码", "名称", "股数", "买入价", "卖出价", "盈亏(元)", "盈亏%", "持有天数", "原因/状态", "记录时间"]
+    return df[[c for c in cols if c in df.columns]]
+
+
+def render_short_term_rules_panel(results=None, rules=None):
+    """短线买卖规则面板：六维打分 + 买点/卖点/止损/仓位纪律（三处共用，展示当前生效参数）"""
+    r = {**STRATEGY_DEFAULTS, **(rules or {})}
     m = get_live_mainline()
     sent = m.get("sentiment") or {}
-    leaders = {str(r.get("code") or ""): r for r in (m.get("top10_leaders") or [])}
-    with st.expander("📐 短线买卖规则（六维打分 + 买卖条件 + 仓位纪律）", expanded=False):
+    leaders = {str(x.get("code") or ""): x for x in (m.get("top10_leaders") or [])}
+    with st.expander("📐 短线买卖规则（六维打分 + 买入/卖出条件 + 仓位纪律）", expanded=False):
         st.caption(
             f"情绪周期 **{sent.get('stage','未获取')}** ｜ 建议仓位 **{sent.get('position_band','未获取')}** ｜ "
             f"单票上限 **{sent.get('single_cap','未获取')}** ｜ 封板率 **{sent.get('seal_rate','未获取')}%** ｜ "
             f"昨涨停溢价 **{sent.get('prev_premium_txt','未获取')}**"
         )
-        st.markdown(f"**主线判定：{m.get('verdict', '主线快照未就绪')}**")
+        st.markdown(f"**主线判定：{m.get('verdict', '主线快照未就绪')}** ｜ "
+                    f"范围：{'仅主线龙头（主线+热点板块+10大龙头）' if r.get('mainline_only') else '全部候选池'}")
         if results:
             rows = []
-            for r in results[:10]:
-                code = str(r.get("code") or "")
+            for x in results[:10]:
+                code = str(x.get("code") or "")
                 lead = leaders.get(code)
                 rows.append({
-                    "代码": code, "名称": r.get("name"),
+                    "代码": code, "名称": x.get("name"),
                     "六维评分": lead.get("score") if lead else "非当日涨停（未评分）",
                     "分级": lead.get("grade") if lead else "5条件候选",
                     "连板": lead.get("lbc") if lead else 0,
                     "换手%": lead.get("turnover") if lead else "-",
                     "封单/流通%": lead.get("seal_ratio") if lead else "-",
-                    "买点条件": lead.get("buy_cond") if lead else "主线内次日高开≥3%、放量突破且不封死",
-                    "止损": "-5%（单笔亏损≤总资金3%）",
+                    "买点条件": lead.get("buy_cond") if lead else f"主线内高开≥{r['buy_min_open_pct']:.0f}%、放量突破且不封死",
+                    "止损": f"-{r['stop_loss_pct']*100:.0f}%（单笔≤总资金{r['single_risk_pct']:.0f}%）",
                 })
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
         c1, c2 = st.columns(2)
         with c1:
-            st.markdown("**✅ 买入条件**")
+            st.markdown("**✅ 买入条件（短线规则开启时生效）**")
             st.markdown(
-                "- 只做主线/热点板块内的核心标的（六维 ≥9 分核心，7–8 分备选，≤6 分剔除）\n"
-                "- 次日高开 ≥3%、早盘封板、炸板 ≤1 次、封单/流通 ≥0.5%、板块内 ≥2 只同步涨停\n"
-                "- 扫板（涨停前 1–2 档主动吃卖单）或回封打板；已封死不排板追高\n"
-                "- 退潮期或昨涨停溢价转负 → 不开新仓"
+                f"- 只做主线/热点板块内核心标的（六维 ≥{r['leader_core_score']} 核心，7–8 备选，≤6 剔除）；"
+                f"{'已勾选「只做主线龙头」' if r.get('mainline_only') else '未限制主线范围'}\n"
+                f"- 次日高开 ≥{r['buy_min_open_pct']:.0f}%、炸板 ≤{r['buy_max_broken']} 次、"
+                f"封单/流通 ≥{r['buy_min_seal_ratio']:.1f}%、板块内 ≥{r['buy_min_sector_zt']} 只同步涨停\n"
+                f"- 扫板（涨停前 1–2 档主动吃卖单）或回封打板；"
+                f"{'已封死不排板追高' if r.get('no_chase_zt') else '允许排板追高'}\n"
+                f"- {'退潮期或昨涨停溢价转负 → 不开新仓' if r.get('risk_off') else '未启用退潮期禁开新仓'}"
             )
         with c2:
-            st.markdown("**🛑 卖出与风控**")
+            st.markdown("**🛑 卖出条件（全部可输入调整）**")
             st.markdown(
-                "- 高开 ≥5%：9:30–9:35 分两笔卖；高开 2%–5%：9:35 前站不稳分时均价线即走\n"
-                "- 平开/低开直接走；次日不涨停即走；硬止损 -5%，单笔亏损 ≤ 总资金 3%\n"
-                "- 高位换手 >15% 且涨幅 <3%、KDJ J 从 >100 回落、MACD 红柱缩短 → 减仓/清仓\n"
-                "- 不隔夜超过 1 个交易日；连亏 2 笔次日降档 50%，连亏 3 笔空仓 1 日"
+                f"- 高开 ≥{r['sell_high_open_1_pct']:.0f}%：9:30–9:35 分两笔卖；"
+                f"高开 {r['sell_high_open_2_pct']:.0f}%–{r['sell_high_open_1_pct']:.0f}%：9:35 前站不稳分时均价线即走\n"
+                f"- 平开/低开直接走；次日不涨停即走；硬止损 **-{r['stop_loss_pct']*100:.1f}%**，"
+                f"止盈 **+{r['take_profit_pct']*100:.1f}%**，单笔亏损 ≤ 总资金 **{r['single_risk_pct']:.0f}%**\n"
+                f"- 高位换手 >{r['sell_turnover_pct']:.0f}% 且涨幅 <{r['sell_stall_pct']:.0f}%、"
+                f"KDJ J 从 >{r['sell_j_high']:.0f} 回落 → 减仓/清仓\n"
+                f"- 最长持有 {r['max_hold_days']} 个交易日；连亏 2 笔次日降档 50%，连亏 3 笔空仓 1 日"
             )
-        st.caption("席位性质本次未获取，六维第5项按中性 1 分；以上为交易逻辑推演，不构成投资建议。")
+        st.caption("短线规则开关关闭时仅按硬止损/止盈/到期执行；席位性质本次未获取，六维第5项按中性 1 分；交易逻辑推演，不构成投资建议。")
+
+
+def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=False, rules_expanded=False, risk_expanded=False, show_backtest_days=False):
+    """三处（用户选股 / 实时监控 / 历史回溯）统一策略设置：全部预设可输入，返回同一份参数字典"""
+    d = {**STRATEGY_DEFAULTS, **(defaults or {})}
+    with st.expander("⚙️ 选股参数（5条件 + 主线龙头，预设可改）", expanded=screen_expanded):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            hot_days = st.number_input("热点回溯交易日", 1, 10, int(d["hot_days"]), key=f"{prefix}_hot_days")
+            topn = st.number_input("每日热点板块 TOP N", 5, 50, int(d["topn"]), key=f"{prefix}_topn")
+            max_members = st.number_input("每板块成分股上限", 5, 100, int(d["max_members"]), key=f"{prefix}_max_members")
+        with c2:
+            year_ma = st.number_input("年线 MA 天数", 100, 500, int(d["year_ma"]), key=f"{prefix}_year_ma")
+            half_ma = st.number_input("半年线 MA 天数", 30, 250, int(d["half_ma"]), key=f"{prefix}_half_ma")
+            breakout_pct = st.number_input("面临突破阈值(%)", 0.5, 10.0, float(d["breakout_pct"]), 0.5, key=f"{prefix}_breakout")
+        with c3:
+            min_streak = st.number_input("MACD红柱连续天数", 1, 10, int(d["min_streak"]), key=f"{prefix}_streak")
+            j_threshold = st.number_input("KDJ J 上限", 20, 100, int(d["j_threshold"]), key=f"{prefix}_j")
+            reduction_days = st.number_input("无减持回溯天数", 30, 365, int(d["reduction_days"]), key=f"{prefix}_red_days")
+        b1, b2, b3, b4 = st.columns(4)
+        with b1:
+            inc_hot = st.checkbox("基于热点板块成分股", bool(d["include_hot_sectors"]), key=f"{prefix}_inc_hot")
+        with b2:
+            inc_leader = st.checkbox("基于热点板块龙头股", bool(d["include_leaders"]), key=f"{prefix}_inc_leader")
+        with b3:
+            inc_ma = st.checkbox("含并购题材", bool(d["include_ma"]), key=f"{prefix}_inc_ma")
+        with b4:
+            use_res = st.checkbox("短中长共振", int(d.get("resonance_min", 0)) > 0, key=f"{prefix}_use_res")
+        resonance_min = st.slider("最少共振周期数（满分4）", 2, 4, int(d.get("resonance_min", 3) or 3), key=f"{prefix}_res_min") if use_res else 0
+        check_reduction = st.checkbox("排除近半年内股东减持", bool(d["check_reduction"]), key=f"{prefix}_chk_red")
+        mainline_only = st.checkbox("只做主线龙头（主线+热点板块+10大龙头成分内筛选）", bool(d["mainline_only"]), key=f"{prefix}_mainline_only")
+
+    with st.expander("📐 短线买卖规则（买入+卖出条件，预设可改）", expanded=rules_expanded):
+        short_rules = st.checkbox("启用短线买卖规则（主线/退潮降档 + 盘口过滤 + 次日卖出条件）", bool(d["short_rules"]), key=f"{prefix}_short_rules")
+        b1, b2, b3, b4 = st.columns(4)
+        with b1:
+            leader_core_score = st.number_input("六维核心分阈值(≥)", 6, 12, int(d["leader_core_score"]), key=f"{prefix}_core_score")
+            buy_min_open_pct = st.number_input("买点：次日高开≥(%)", 0.0, 10.0, float(d["buy_min_open_pct"]), 0.5, key=f"{prefix}_buy_open")
+            buy_min_seal_ratio = st.number_input("买点：封单/流通≥(%)", 0.0, 5.0, float(d["buy_min_seal_ratio"]), 0.1, key=f"{prefix}_buy_seal")
+        with b2:
+            buy_max_broken = st.number_input("买点：炸板≤(次)", 0, 5, int(d["buy_max_broken"]), key=f"{prefix}_buy_broken")
+            buy_min_sector_zt = st.number_input("买点：板块同步涨停≥(只)", 1, 10, int(d["buy_min_sector_zt"]), key=f"{prefix}_buy_zt")
+            single_risk_pct = st.number_input("单笔亏损≤总资金(%)", 0.5, 10.0, float(d["single_risk_pct"]), 0.5, key=f"{prefix}_single_risk")
+        with b3:
+            stop_loss_pct = st.number_input("卖出：硬止损(%)", 1.0, 30.0, float(d["stop_loss_pct"]) * 100, 0.5, key=f"{prefix}_stop") / 100.0
+            take_profit_pct = st.number_input("卖出：止盈(%)", 1.0, 200.0, float(d["take_profit_pct"]) * 100, 1.0, key=f"{prefix}_tp") / 100.0
+            sell_high_open_1_pct = st.number_input("卖出：高开≥(%)分两笔卖", 1.0, 20.0, float(d["sell_high_open_1_pct"]), 0.5, key=f"{prefix}_sell_ho1")
+        with b4:
+            sell_high_open_2_pct = st.number_input("卖出：高开≥(%)看均价线", 0.0, 15.0, float(d["sell_high_open_2_pct"]), 0.5, key=f"{prefix}_sell_ho2")
+            sell_turnover_pct = st.number_input("卖出：高位换手>(%)", 5.0, 50.0, float(d["sell_turnover_pct"]), 1.0, key=f"{prefix}_sell_hs")
+            sell_stall_pct = st.number_input("卖出：且涨幅<(%)", 0.0, 15.0, float(d["sell_stall_pct"]), 0.5, key=f"{prefix}_sell_stall")
+        c5, c6, c7, c8 = st.columns(4)
+        with c5:
+            sell_j_high = st.number_input("卖出：J 从>(%)回落", 80.0, 150.0, float(d["sell_j_high"]), 1.0, key=f"{prefix}_sell_j")
+        with c6:
+            max_hold_days = st.number_input("最长持有交易日", 1, 120, int(d["max_hold_days"]), key=f"{prefix}_hold_days")
+        with c7:
+            risk_off = st.checkbox("退潮/昨涨停溢价转负不开新仓", bool(d["risk_off"]), key=f"{prefix}_risk_off")
+        with c8:
+            no_chase_zt = st.checkbox("已封涨停不追排板", bool(d["no_chase_zt"]), key=f"{prefix}_no_chase")
+
+    with st.expander("💰 资金与交易成本（预设可改）", expanded=risk_expanded):
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            start_cash = st.number_input("起始资金（元）", 1000.0, 10000000.0, float(d["start_cash"]), 1000.0, key=f"{prefix}_cash")
+            max_positions = st.number_input("最大持仓只数", 1, 20, int(d["max_positions"]), key=f"{prefix}_max_pos")
+        with c2:
+            position_pct = st.number_input("单票仓位上限(%)", 5.0, 100.0, float(d["position_pct"]) * 100, 1.0, key=f"{prefix}_pos_pct") / 100.0
+            max_new_per_day = st.number_input("每日最多新开仓", 1, 10, int(d["max_new_per_day"]), key=f"{prefix}_max_new")
+        with c3:
+            slippage_pct = st.number_input("单边滑点(‰)", 0.0, 10.0, float(d["slippage_pct"]) * 1000, 0.1, key=f"{prefix}_slip") / 1000.0
+            commission_rate = st.number_input("佣金(‰，最低5元)", 0.0, 5.0, float(d["commission_rate"]) * 1000, 0.05, key=f"{prefix}_comm") / 1000.0
+            stamp_tax_rate = st.number_input("卖出印花税(‰)", 0.0, 5.0, float(d["stamp_tax_rate"]) * 1000, 0.1, key=f"{prefix}_tax") / 1000.0
+        with c4:
+            buy_on = st.selectbox("买入价基准", ["next_open", "signal_close"],
+                                  index=0 if d.get("buy_on", "next_open") == "next_open" else 1,
+                                  format_func=lambda x: "次日开盘价" if x == "next_open" else "信号日收盘价",
+                                  key=f"{prefix}_buy_on")
+            t_plus_1 = st.checkbox("T+1 限制（A股）", bool(d["t_plus_1"]), key=f"{prefix}_tplus1")
+            sim_days = st.number_input("模拟交易日数", 10, 250, int(d["sim_days"]), key=f"{prefix}_days") if show_backtest_days else int(d["sim_days"])
+
+    return {
+        "hot_days": hot_days, "topn": topn, "max_members": max_members,
+        "year_ma": year_ma, "half_ma": half_ma, "breakout_pct": breakout_pct,
+        "min_streak": min_streak, "j_threshold": j_threshold, "reduction_days": reduction_days,
+        "include_hot_sectors": inc_hot, "include_leaders": inc_leader, "include_ma": inc_ma,
+        "resonance_min": resonance_min, "check_reduction": check_reduction,
+        "mainline_only": mainline_only,
+        "short_rules": short_rules, "leader_core_score": leader_core_score,
+        "buy_min_open_pct": buy_min_open_pct, "buy_max_broken": buy_max_broken,
+        "buy_min_seal_ratio": buy_min_seal_ratio, "buy_min_sector_zt": buy_min_sector_zt,
+        "sell_high_open_1_pct": sell_high_open_1_pct, "sell_high_open_2_pct": sell_high_open_2_pct,
+        "sell_turnover_pct": sell_turnover_pct, "sell_stall_pct": sell_stall_pct,
+        "sell_j_high": sell_j_high, "risk_off": risk_off, "no_chase_zt": no_chase_zt,
+        "single_risk_pct": single_risk_pct,
+        "start_cash": start_cash, "sim_days": sim_days,
+        "max_positions": max_positions, "position_pct": position_pct,
+        "max_new_per_day": max_new_per_day, "max_hold_days": max_hold_days,
+        "stop_loss_pct": stop_loss_pct, "take_profit_pct": take_profit_pct,
+        "buy_on": buy_on, "slippage_pct": slippage_pct,
+        "commission_rate": commission_rate, "min_commission": 5.0,
+        "stamp_tax_rate": stamp_tax_rate, "t_plus_1": t_plus_1,
+        "_rule_version": 2,
+    }
+
+
+def render_sim_params(prefix="sim", *, screen_expanded=False, risk_expanded=True, defaults=None, show_backtest_days=False):
+    """兼容旧调用：统一策略设置，返回 (screen_kwargs, sim_kwargs)"""
+    s = render_strategy_settings(prefix, defaults, screen_expanded=screen_expanded,
+                                 rules_expanded=False, risk_expanded=risk_expanded,
+                                 show_backtest_days=show_backtest_days)
+    return s, s
 
 
 def render_user_screener():
-    """用户选股：5条件参数可输入，预设每日提醒默认值；支持富途实时热点+龙头与短中长共振"""
+    """用户选股：与实时监控/历史回溯共用同一套可输入预设（默认只做主线龙头）"""
     st.markdown("#### 🎯 用户选股（5条件自定义筛选）")
-    st.caption("预设为每日微信提醒的 5 个条件，可自由调整参数；已融合富途实时热点 TOP15 与实时龙头股（双源）")
+    st.caption("预设与「实时监控 / 历史回溯模拟」完全一致，均可自由输入；已融合富途实时热点 TOP15 与实时龙头股（双源）")
 
-    with st.expander("⚙️ 选股参数（点击展开/收起）", expanded=True):
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            hot_days = st.number_input("热点回溯交易日", 1, 10, 3, key="scr_hot_days")
-            topn = st.number_input("每日热点板块 TOP N", 5, 50, 15, key="scr_topn")
-            max_members = st.number_input("每板块成分股上限", 5, 100, 30, key="scr_max_members")
-        with c2:
-            year_ma = st.number_input("年线 MA 天数", 100, 500, 250, key="scr_year_ma")
-            half_ma = st.number_input("半年线 MA 天数", 30, 250, 120, key="scr_half_ma")
-            breakout_pct = st.number_input("面临突破阈值(%)", 0.5, 10.0, 3.0, 0.5, key="scr_breakout")
-        with c3:
-            min_streak = st.number_input("MACD红柱连续天数", 1, 10, 3, key="scr_macd_streak")
-            j_threshold = st.number_input("KDJ J 上限", 20, 100, 80, key="scr_j_th")
-            reduction_days = st.number_input("无减持回溯天数", 30, 365, 180, key="scr_red_days")
-
-        b1, b2, b3, b4 = st.columns(4)
-        with b1:
-            inc_hot = st.checkbox("基于热点板块成分股", True, key="scr_inc_hot")
-        with b2:
-            inc_leader = st.checkbox("基于热点板块龙头股", True, key="scr_inc_leader")
-        with b3:
-            inc_ma = st.checkbox("含并购题材", True, key="scr_inc_ma")
-        with b4:
-            use_res = st.checkbox("短中长共振", False, key="scr_use_res")
-        resonance_min = 0
-        if use_res:
-            resonance_min = st.slider("最少共振周期数（满分4）", 2, 4, 3, key="scr_res_min")
-        check_reduction = st.checkbox("排除近半年内股东减持", True, key="scr_chk_reduction")
-        mainline_only = st.checkbox("只做主线龙头（主线+热点板块+10大龙头成分内筛选）", False, key="scr_mainline_only")
+    cfg = render_strategy_settings("scr", screen_expanded=True, rules_expanded=False, risk_expanded=False)
 
     col_run, col_note = st.columns([1, 4], vertical_alignment="center")
     with col_run:
@@ -5602,16 +5788,17 @@ def render_user_screener():
             with st.spinner("正在拉取热点板块与日线数据，按 5 条件筛选中..."):
                 try:
                     res, stats = run_user_screener(
-                        hot_days=hot_days, topn=topn, max_members=max_members,
-                        year_ma=year_ma, half_ma=half_ma, breakout_pct=breakout_pct,
-                        min_streak=min_streak, j_threshold=j_threshold,
-                        reduction_days=reduction_days,
-                        include_hot_sectors=inc_hot, include_leaders=inc_leader,
-                        include_ma=inc_ma, resonance_min=resonance_min,
-                        check_reduction=check_reduction, mainline_only=mainline_only,
+                        hot_days=cfg["hot_days"], topn=cfg["topn"], max_members=cfg["max_members"],
+                        year_ma=cfg["year_ma"], half_ma=cfg["half_ma"], breakout_pct=cfg["breakout_pct"],
+                        min_streak=cfg["min_streak"], j_threshold=cfg["j_threshold"],
+                        reduction_days=cfg["reduction_days"],
+                        include_hot_sectors=cfg["include_hot_sectors"], include_leaders=cfg["include_leaders"],
+                        include_ma=cfg["include_ma"], resonance_min=cfg["resonance_min"],
+                        check_reduction=cfg["check_reduction"], mainline_only=cfg["mainline_only"],
                     )
                     st.session_state["scr_results"] = res
                     st.session_state["scr_stats"] = stats
+                    st.session_state["scr_cfg"] = cfg
                 except Exception as e:
                     st.session_state["scr_results"] = []
                     st.session_state["scr_stats"] = {"error": str(e)[:200]}
@@ -5641,7 +5828,7 @@ def render_user_screener():
     } for r in results])
     st.dataframe(df, use_container_width=True, hide_index=True)
 
-    render_short_term_rules_panel(results)
+    render_short_term_rules_panel(results, st.session_state.get("scr_cfg"))
     st.caption("➕ 关注写入推荐股票池（需登录）；每日定时由 ECS 准时推送十大财经新闻 + 市场主线 + 热点板块 + 10大龙头 + 选股结果")
     for i, r in enumerate(results[:10]):
         c1, c2 = st.columns([5, 1], vertical_alignment="center")
@@ -5699,6 +5886,17 @@ def run_simulator(screen_kwargs, sim_kwargs):
     if not pool:
         return {"error": "候选池为空，请检查 Tushare 数据"}
 
+    # 与用户选股/实时监控一致：只做主线龙头（主线+热点板块+10大龙头成分内）
+    if screen_kwargs.get("mainline_only", True):
+        allowed, allowed_codes = get_mainline_scope()
+        pool = {
+            c: e for c, e in pool.items()
+            if (set(e.get("hot_sectors") or set()) & allowed)
+            or c in allowed_codes or e.get("is_leader")
+        }
+        if not pool:
+            return {"error": "主线范围为空，请确认 ECS 主线快照已就绪或取消「只做主线龙头」"}
+
     hist_days = int(screen_kwargs["year_ma"]) + 35 + int(sim_kwargs["sim_days"])
     hist = core.fetch_history(trade_days, pool, hist_days)
     reduction_codes = (
@@ -5707,7 +5905,12 @@ def run_simulator(screen_kwargs, sim_kwargs):
     )
     return sim_trader.run_simulation(
         trade_days, pool, hist, reduction_codes,
-        sim_params=sim_kwargs,
+        sim_params={**sim_kwargs, **{k: v for k, v in screen_kwargs.items()
+                                    if k in ("short_rules", "sell_high_open_1_pct", "sell_high_open_2_pct",
+                                             "sell_turnover_pct", "sell_stall_pct", "sell_j_high",
+                                             "risk_off", "no_chase_zt", "single_risk_pct",
+                                             "buy_min_open_pct", "buy_max_broken", "buy_min_seal_ratio",
+                                             "leader_core_score", "mainline_only")}},
         screen_params={
             "year_ma": int(screen_kwargs["year_ma"]),
             "half_ma": int(screen_kwargs["half_ma"]),
@@ -5720,7 +5923,7 @@ def run_simulator(screen_kwargs, sim_kwargs):
 
 
 def _sim_params_defaults(user_id):
-    """读取用户已保存的实时模拟盘参数，未保存时返回空 dict"""
+    """读取用户已保存的实时模拟盘参数；旧版账户参数自动补齐新版短线规则预设"""
     if not user_id:
         return {}
     try:
@@ -5728,84 +5931,19 @@ def _sim_params_defaults(user_id):
         if rows:
             p = dict(rows[0].get("params") or {})
             p["start_cash"] = rows[0].get("start_cash", 50000)
+            if p.get("_rule_version") != 2:
+                for k in ("mainline_only", "short_rules", "leader_core_score",
+                          "buy_min_open_pct", "buy_max_broken", "buy_min_seal_ratio",
+                          "buy_min_sector_zt", "sell_high_open_1_pct", "sell_high_open_2_pct",
+                          "sell_turnover_pct", "sell_stall_pct", "sell_j_high",
+                          "risk_off", "no_chase_zt", "single_risk_pct"):
+                    p.setdefault(k, STRATEGY_DEFAULTS[k])
+                p.setdefault("stop_loss_pct", STRATEGY_DEFAULTS["stop_loss_pct"])
+                p["_rule_version"] = 2
             return p
     except Exception:
         pass
     return {}
-
-
-def render_sim_params(prefix="sim", *, screen_expanded=False, risk_expanded=True, defaults=None):
-    """模拟盘参数面板：选股 5 条件 + 资金风控参数，预设与用户选股一致，均可输入"""
-    defaults = defaults or {}
-    with st.expander("⚙️ 选股参数（与用户选股一致，预设可改）", expanded=screen_expanded):
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            hot_days = st.number_input("热点回溯交易日", 1, 10, int(defaults.get("hot_days", 3)), key=f"{prefix}_hot_days")
-            topn = st.number_input("每日热点板块 TOP N", 5, 50, int(defaults.get("topn", 15)), key=f"{prefix}_topn")
-            max_members = st.number_input("每板块成分股上限", 5, 100, int(defaults.get("max_members", 30)), key=f"{prefix}_max_members")
-        with c2:
-            year_ma = st.number_input("年线 MA 天数", 100, 500, int(defaults.get("year_ma", 250)), key=f"{prefix}_year_ma")
-            half_ma = st.number_input("半年线 MA 天数", 30, 250, int(defaults.get("half_ma", 120)), key=f"{prefix}_half_ma")
-            breakout_pct = st.number_input("面临突破阈值(%)", 0.5, 10.0, float(defaults.get("breakout_pct", 3.0)), 0.5, key=f"{prefix}_breakout")
-        with c3:
-            min_streak = st.number_input("MACD红柱连续天数", 1, 10, int(defaults.get("min_streak", 3)), key=f"{prefix}_streak")
-            j_threshold = st.number_input("KDJ J 上限", 20, 100, int(defaults.get("j_threshold", 80)), key=f"{prefix}_j")
-            reduction_days = st.number_input("无减持回溯天数", 30, 365, int(defaults.get("reduction_days", 180)), key=f"{prefix}_red_days")
-        b1, b2, b3, b4 = st.columns(4)
-        with b1:
-            inc_hot = st.checkbox("基于热点板块成分股", bool(defaults.get("include_hot_sectors", True)), key=f"{prefix}_inc_hot")
-        with b2:
-            inc_leader = st.checkbox("基于热点板块龙头股", bool(defaults.get("include_leaders", True)), key=f"{prefix}_inc_leader")
-        with b3:
-            inc_ma = st.checkbox("含并购题材", bool(defaults.get("include_ma", True)), key=f"{prefix}_inc_ma")
-        with b4:
-            use_res = st.checkbox("短中长共振", bool(defaults.get("resonance_min", 0) > 0), key=f"{prefix}_use_res")
-        resonance_min = st.slider("最少共振周期数（满分4）", 2, 4, int(defaults.get("resonance_min", 3)), key=f"{prefix}_res_min") if use_res else 0
-        check_reduction = st.checkbox("排除近半年内股东减持", bool(defaults.get("check_reduction", True)), key=f"{prefix}_chk_red")
-
-    with st.expander("💰 资金与风控参数（预设可改）", expanded=risk_expanded):
-        c1, c2, c3, c4 = st.columns(4)
-        with c1:
-            start_cash = st.number_input("起始资金（元）", 1000.0, 10000000.0, float(defaults.get("start_cash", 50000.0)), 1000.0, key=f"{prefix}_cash")
-            sim_days = st.number_input("模拟交易日数", 10, 250, int(defaults.get("sim_days", 60)), key=f"{prefix}_days")
-            max_positions = st.number_input("最大持仓只数", 1, 20, int(defaults.get("max_positions", 5)), key=f"{prefix}_max_pos")
-        with c2:
-            position_pct = st.number_input("单票仓位上限(%)", 5.0, 100.0, float(defaults.get("position_pct", 0.20)) * 100, 1.0, key=f"{prefix}_pos_pct")
-            max_new_per_day = st.number_input("每日最多新开仓", 1, 10, int(defaults.get("max_new_per_day", 2)), key=f"{prefix}_max_new")
-            max_hold_days = st.number_input("最长持有交易日", 1, 120, int(defaults.get("max_hold_days", 20)), key=f"{prefix}_hold_days")
-        with c3:
-            stop_loss_pct = st.number_input("止损线(%)", 1.0, 50.0, float(defaults.get("stop_loss_pct", 0.08)) * 100, 0.5, key=f"{prefix}_stop")
-            take_profit_pct = st.number_input("止盈线(%)", 1.0, 200.0, float(defaults.get("take_profit_pct", 0.20)) * 100, 1.0, key=f"{prefix}_tp")
-            buy_on = st.selectbox("买入价基准", ["next_open", "signal_close"], index=0 if defaults.get("buy_on", "next_open") == "next_open" else 1,
-                                  format_func=lambda x: "次日开盘价" if x == "next_open" else "信号日收盘价",
-                                  key=f"{prefix}_buy_on")
-        with c4:
-            slippage_pct = st.number_input("单边滑点(‰)", 0.0, 10.0, float(defaults.get("slippage_pct", 0.001)) * 1000, 0.1, key=f"{prefix}_slip") / 1000.0
-            commission_rate = st.number_input("佣金(‰，最低5元)", 0.0, 5.0, float(defaults.get("commission_rate", 0.00025)) * 1000, 0.05, key=f"{prefix}_comm") / 1000.0
-            stamp_tax_rate = st.number_input("卖出印花税(‰)", 0.0, 5.0, float(defaults.get("stamp_tax_rate", 0.0005)) * 1000, 0.1, key=f"{prefix}_tax") / 1000.0
-            t_plus_1 = st.checkbox("T+1 限制（A股）", bool(defaults.get("t_plus_1", True)), key=f"{prefix}_tplus1")
-            short_rules = st.checkbox("启用短线买卖规则（主线/退潮降档 + 盘口过滤 + 次日不涨停/J高位回落）",
-                                      bool(defaults.get("short_rules", True)), key=f"{prefix}_short_rules")
-
-    screen_kwargs = {
-        "hot_days": hot_days, "topn": topn, "max_members": max_members,
-        "year_ma": year_ma, "half_ma": half_ma, "breakout_pct": breakout_pct,
-        "min_streak": min_streak, "j_threshold": j_threshold, "reduction_days": reduction_days,
-        "include_hot_sectors": inc_hot, "include_leaders": inc_leader,
-        "include_ma": inc_ma, "resonance_min": resonance_min,
-        "check_reduction": check_reduction,
-    }
-    sim_kwargs = {
-        "start_cash": start_cash, "sim_days": sim_days,
-        "max_positions": max_positions, "position_pct": position_pct / 100.0,
-        "max_new_per_day": max_new_per_day, "max_hold_days": max_hold_days,
-        "stop_loss_pct": stop_loss_pct / 100.0, "take_profit_pct": take_profit_pct / 100.0,
-        "buy_on": buy_on, "slippage_pct": slippage_pct,
-        "commission_rate": commission_rate, "min_commission": 5.0,
-        "stamp_tax_rate": stamp_tax_rate, "t_plus_1": t_plus_1,
-        "short_rules": short_rules,
-    }
-    return screen_kwargs, sim_kwargs
 
 
 # ---- 实时模拟盘 Supabase 读写 ----
@@ -5861,9 +5999,8 @@ def render_live_sim():
     sent = m.get("sentiment") or {}
     if sent:
         st.caption(
-            f"📐 自动执行规则：情绪 {sent.get('stage','-')} → 仓位 {sent.get('position_band','-')}（单票上限 {sent.get('single_cap','-')}）；"
-            "退潮期/昨涨停溢价转负不开新仓；盘口过滤炸板≤1、封单/流通≥0.3%、换手5%–35%；"
-            "卖出：止损/止盈 → 高位换手>15%且涨幅<3% → 次日不涨停 → J高位回落 → 到期"
+            f"📐 当前盘面：情绪 {sent.get('stage','-')} → 仓位 {sent.get('position_band','-')}（单票上限 {sent.get('single_cap','-')}）；"
+            "具体买卖阈值见下方「短线买卖规则」，参数全部可输入并与用户选股/历史回溯一致"
         )
 
     if not st.session_state.get("authenticated"):
@@ -5874,7 +6011,7 @@ def render_live_sim():
     uid = encode_supabase_eq(str(user_id))
     accounts = _sim_sb_get(f"sim_accounts?user_id=eq.{uid}&select=*")
     acc = accounts[0] if accounts else {}
-    saved = acc.get("params") or {}
+    saved = _sim_params_defaults(user_id) or acc.get("params") or {}
     defaults = {**saved, "start_cash": acc.get("start_cash", 50000)}
 
     # 引擎在线状态
@@ -5887,7 +6024,8 @@ def render_live_sim():
             online = False
     st.markdown("🟢 **ECS 引擎在线**（最近扫描：" + str(last_scan)[11:19] + "）" if online else "🟡 **引擎待机 / 非交易时段**（交易时段 09:30–11:30、13:00–15:00 自动扫描）")
 
-    screen_kwargs, sim_kwargs = render_sim_params("live", screen_expanded=False, risk_expanded=True, defaults=defaults)
+    cfg = render_strategy_settings("live", defaults, screen_expanded=False, rules_expanded=True, risk_expanded=True)
+    render_short_term_rules_panel(rules=cfg)
 
     # 模拟盘启停状态：预设不启动，单一操作入口，避免勾选框与按钮语义重复
     is_running = bool(acc.get("enabled", False))
@@ -5897,8 +6035,7 @@ def render_live_sim():
         st.info("⚪ **模拟盘未启动（预设）**：设置好参数后点「▶️ 启动模拟盘」开始自动买卖")
 
     def _live_save(enabled_flag):
-        merged = {**screen_kwargs, **sim_kwargs}
-        return _sim_save_account(user_id, sim_kwargs["start_cash"], merged, enabled_flag)
+        return _sim_save_account(user_id, cfg["start_cash"], cfg, enabled_flag)
 
     c1, c2, c3, c4 = st.columns(4)
     with c1:
@@ -5938,27 +6075,28 @@ def render_live_sim():
             st.rerun()
     with c4:
         if guard_button("♻️ 重置为起始资金", key="live_sim_reset", use_container_width=True):
-            _sim_reset_account(user_id, sim_kwargs["start_cash"])
+            _sim_reset_account(user_id, cfg["start_cash"])
             st.success("✅ 已清空持仓/成交/净值，账户重置")
             st.rerun()
 
     st.markdown("---")
-    positions = _sim_sb_get(f"sim_positions?user_id=eq.{uid}")
-    trades = _sim_sb_get(f"sim_trades?user_id=eq.{uid}&order=created_at.desc&limit=100")
+    positions = _sim_sb_get(f"sim_positions?user_id=eq.{uid}&order=buy_date.desc")
+    trades = _sim_sb_get(f"sim_trades?user_id=eq.{uid}&order=id.desc&limit=200")
     equity = _sim_sb_get(f"sim_equity?user_id=eq.{uid}&order=trade_date.asc")
 
-    cash = float(acc.get("cash", sim_kwargs["start_cash"]))
-    start_cash = float(acc.get("start_cash", sim_kwargs["start_cash"]))
+    cash = float(acc.get("cash", cfg["start_cash"]))
+    start_cash = float(acc.get("start_cash", cfg["start_cash"]))
     pos_value = sum(float(x.get("buy_price", 0)) * int(x.get("shares", 0)) for x in positions)
     total = cash + pos_value
-    wins = [x for x in trades if float(x.get("pnl", 0)) > 0]
+    closed = [x for x in trades if x.get("sell_date")]
+    wins = [x for x in closed if float(x.get("pnl", 0)) > 0]
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("可用现金", f"¥{cash:,.2f}")
     m2.metric("账户总资产", f"¥{total:,.2f}")
     m3.metric("累计收益率", f"{(total / start_cash - 1) * 100:+.2f}%", delta_color="inverse")
     m4.metric("当前持仓", f"{len(positions)} 只")
-    m5.metric("已平仓胜率", f"{(len(wins) / len(trades) * 100) if trades else 0:.1f}%", f"{len(wins)}/{len(trades)} 笔")
-    st.caption("注：持仓市值按买入价估算，实际盈亏以 ECS 实时扫描后的净值为准")
+    m5.metric("已平仓胜率", f"{(len(wins) / len(closed) * 100) if closed else 0:.1f}%", f"{len(wins)}/{len(closed)} 笔")
+    st.caption(f"注：持仓市值按买入价估算，实际盈亏以 ECS 实时扫描后的净值为准；自动成交记录共 {len(trades)} 条（买入 {len(trades)-len(closed)} / 已平仓 {len(closed)}）")
 
     if equity:
         df_eq = pd.DataFrame(equity)
@@ -5974,21 +6112,22 @@ def render_live_sim():
     sub_pos, sub_log = st.tabs(["📌 当前持仓", "📋 自动成交记录"])
     with sub_pos:
         if positions:
-            st.dataframe(pd.DataFrame(positions), use_container_width=True, hide_index=True)
+            st.dataframe(_format_sim_table(positions, "positions"), use_container_width=True, hide_index=True)
         else:
             st.info("当前空仓，等待盘中买点信号")
     with sub_log:
         if trades:
-            st.dataframe(pd.DataFrame(trades), use_container_width=True, hide_index=True)
+            st.dataframe(_format_sim_table(trades, "trades"), use_container_width=True, hide_index=True)
         else:
-            st.info("暂无已平仓成交记录")
+            st.info("暂无自动成交记录（ECS 盘中触发买入/卖出后会自动写入）")
 
 
 def render_backtest_sim():
     """历史回溯子 Tab：跑过去 N 个交易日，用于快速验证参数"""
     st.markdown("#### 📈 历史回溯模拟")
-    st.caption("用与「用户选股」相同的 5 条件回测过去 N 个交易日；信号用 T-1 收盘数据，买入按次日开盘，计入滑点/佣金/印花税")
-    screen_kwargs, sim_kwargs = render_sim_params("back", screen_expanded=False, risk_expanded=True)
+    st.caption("用与「用户选股 / 实时监控」完全相同的 5 条件 + 短线买卖规则回测过去 N 个交易日；信号用 T-1 收盘数据，买入按次日开盘，计入滑点/佣金/印花税")
+    cfg = render_strategy_settings("back", screen_expanded=False, rules_expanded=True, risk_expanded=True, show_backtest_days=True)
+    render_short_term_rules_panel(rules=cfg)
 
     col_run, col_note = st.columns([1, 4], vertical_alignment="center")
     with col_run:
@@ -6002,9 +6141,9 @@ def render_backtest_sim():
         else:
             with st.spinner("正在拉取热点板块与日线数据并运行模拟盘，约 60–90 秒..."):
                 try:
-                    res = run_simulator(screen_kwargs, sim_kwargs)
+                    res = run_simulator(cfg, cfg)
                     st.session_state["sim_result"] = res
-                    st.session_state["sim_params"] = sim_kwargs
+                    st.session_state["sim_params"] = cfg
                 except Exception as e:
                     st.session_state["sim_result"] = {"error": str(e)[:200]}
 
@@ -6048,8 +6187,8 @@ def render_backtest_sim():
         if res["trade_log"]:
             st.dataframe(pd.DataFrame(res["trade_log"]), use_container_width=True, hide_index=True)
         else:
-            st.info("模拟区间内尚无已平仓交易")
-    st.caption("⚠️ 模拟结果仅供策略研究参考，不构成投资建议；历史表现不代表未来收益。")
+            st.info("模拟区间内尚无成交记录")
+    st.caption("⚠️ 交易明细含买入/卖出方向；日线数据不含盘中分时均价与封单，高开/滞涨/J回落等卖点按日线可观测字段近似，退潮期与封板盘口过滤以实时监控为准。模拟结果仅供策略研究参考，不构成投资建议。")
 
 
 def render_simulator():
@@ -6242,7 +6381,7 @@ def render_wechat_push_settings():
                             mc = _load_mainline_core()
                             ml = mc.analyze(news=news)
                             slim = {k: ml.get(k) for k in (
-                                "date", "verdict", "sentiment", "mainline", "hot_sectors",
+                                "verdict", "sentiment", "mainline", "hot_sectors",
                                 "top10_leaders", "amount_top10", "pct_top10", "news", "zt_map", "updated_at"
                             )}
                             slim["id"] = 1

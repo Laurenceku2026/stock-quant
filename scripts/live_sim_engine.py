@@ -460,7 +460,13 @@ def _sig_key(p):
         float(p.get("breakout_pct", 3.0)), int(p.get("min_streak", 3)),
         float(p.get("j_threshold", 80)), bool(p.get("check_reduction", True)),
         bool(p.get("include_hot_sectors", True)), bool(p.get("include_leaders", True)),
-        bool(p.get("include_ma", True)),
+        bool(p.get("include_ma", True)), int(p.get("resonance_min", 0)),
+        bool(p.get("mainline_only", True)), bool(p.get("short_rules", True)),
+        float(p.get("stop_loss_pct", 0.05)), float(p.get("take_profit_pct", 0.20)),
+        float(p.get("sell_turnover_pct", 15.0)), float(p.get("sell_stall_pct", 3.0)),
+        float(p.get("sell_j_high", 100.0)), float(p.get("sell_high_open_1_pct", 5.0)),
+        float(p.get("sell_high_open_2_pct", 2.0)), bool(p.get("risk_off", True)),
+        bool(p.get("no_chase_zt", True)), float(p.get("single_risk_pct", 3.0)),
     )
 
 
@@ -513,6 +519,25 @@ def build_live_pool(daily, hot_sectors, params):
             })
             info["is_leader"] = True
             info["hot_sectors"].add(sec.get("sector_name") or "")
+
+    # 只做主线龙头：主线 + 热点板块 TOP10 + 10大龙头成分 + 富途实时热点成分与龙头
+    if params.get("mainline_only", True):
+        allowed = set(daily.get("mainline_names") or [])
+        allowed |= set(daily.get("hot_sector_names") or [])
+        allowed_codes = set(daily.get("leader_codes") or [])
+        for sec in (hot_sectors or []):
+            if sec.get("sector_name"):
+                allowed.add(str(sec["sector_name"]))
+            if sec.get("leader_code"):
+                allowed_codes.add(str(sec["leader_code"]))
+            for m in (sec.get("top_members") or []):
+                if m.get("code"):
+                    allowed_codes.add(str(m["code"]))
+        out = {
+            c: e for c, e in out.items()
+            if (set(e.get("hot_sectors") or set()) & allowed)
+            or c in allowed_codes or e.get("is_leader")
+        }
     return out
 
 
@@ -590,7 +615,7 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
     p = acc.get("params") or {}
     cash = float(acc.get("cash", acc.get("start_cash", 50000)))
     slippage = float(p.get("slippage_pct", 0.001))
-    stop_loss = float(p.get("stop_loss_pct", 0.08))
+    stop_loss = float(p.get("stop_loss_pct", 0.05))
     take_profit = float(p.get("take_profit_pct", 0.20))
     max_hold = int(p.get("max_hold_days", 20))
     max_positions = max(1, int(p.get("max_positions", 5)))
@@ -598,15 +623,27 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
     max_new = max(1, int(p.get("max_new_per_day", 2)))
     t_plus_1 = bool(p.get("t_plus_1", True))
     short_rules = bool(p.get("short_rules", True))
+    ho1 = float(p.get("sell_high_open_1_pct", 5.0))
+    ho2 = float(p.get("sell_high_open_2_pct", 2.0))
+    hs_th = float(p.get("sell_turnover_pct", 15.0))
+    stall_pct = float(p.get("sell_stall_pct", 3.0))
+    j_hi = float(p.get("sell_j_high", 100.0))
+    single_risk = float(p.get("single_risk_pct", 3.0))
+    min_seal = float(p.get("buy_min_seal_ratio", 0.5)) / 100.0
+    max_broken = int(p.get("buy_max_broken", 1))
     zt_map = daily.get("zt_map") or {}
     sent = daily.get("sentiment") or {}
     stage = str(sent.get("stage") or "")
+    now_bj = datetime.now(BEIJING_TZ)
+    buy_stamp = now_bj.strftime("%Y%m%d %H:%M:%S")
+    sell_stamp = buy_stamp
     events = []
     del_positions = []
     ins_trades = []
+    trade_updates = []
     ups_positions = []
 
-    # 1) 持仓退出判断（止损优先 > 止盈 > 短线拥挤度/不涨停 > 到期）
+    # 1) 持仓退出判断（高开分笔卖 > 止损 > 止盈 > 短线拥挤度/不涨停 > 到期）
     remain = []
     for pos in positions:
         code = pos["ts_code"]
@@ -615,7 +652,8 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
             remain.append(pos)
             continue
         buy_price = float(pos["buy_price"])
-        buy_date = str(pos["buy_date"])
+        buy_date_full = str(pos["buy_date"])
+        buy_date = buy_date_full[:8]
         held = (datetime.strptime(today, "%Y%m%d") - datetime.strptime(buy_date, "%Y%m%d")).days
         if t_plus_1 and buy_date >= today:
             remain.append(pos)
@@ -623,28 +661,38 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
         stop_px = buy_price * (1 - stop_loss)
         target_px = buy_price * (1 + take_profit)
         reason, raw_px = None, None
-        if q["low"] <= stop_px:
+        gap_pct = (float(q.get("open") or q["close"]) / buy_price - 1) * 100
+        avg_px = (float(q.get("turnover") or 0) / float(q.get("vol") or 0)) if float(q.get("vol") or 0) > 0 else 0
+        if short_rules and held >= 1:
+            if now_bj.hour < 9 or (now_bj.hour == 9 and now_bj.minute < 35):
+                if gap_pct >= ho1:
+                    reason, raw_px = f"高开≥{ho1:.0f}%分两笔卖", q["open"]
+            elif gap_pct >= ho1:
+                reason, raw_px = f"高开≥{ho1:.0f}%分两笔卖", q["close"]
+            elif ho2 <= gap_pct < ho1 and avg_px > 0 and q["close"] < avg_px:
+                reason, raw_px = f"高开{ho2:.0f}%-{ho1:.0f}%站不稳分时均价线", q["close"]
+        if reason is None and q["low"] <= stop_px:
             reason, raw_px = "止损", min(q["open"], stop_px)
-        elif q["high"] >= target_px:
+        elif reason is None and q["high"] >= target_px:
             reason, raw_px = "止盈", max(q["open"], target_px)
-        elif short_rules:
-            # 短线卖出规则（半年 6654 次卖点事件实测有效）
+        elif reason is None and short_rules:
+            # 短线卖出规则（预设可输入，与用户选股/历史回溯一致）
             z = zt_map.get(code) or {}
             q_pct = float(q.get("pct_change") or 0)
             hs = float(q.get("turnover_rate") or z.get("hs") or 0)
-            if hs > 15 and q_pct < 3:
-                reason, raw_px = "高位滞涨(换手>15%涨幅<3%)", q["close"]
+            if hs > hs_th and q_pct < stall_pct:
+                reason, raw_px = f"高位滞涨(换手>{hs_th:.0f}%涨幅<{stall_pct:.0f}%)", q["close"]
             elif held >= 1 and q["close"] > buy_price and q_pct < 9.5:
                 reason, raw_px = "次日不涨停", q["close"]
             else:
                 try:
                     ohlc = _extract_ohlc(daily.get("hist_compact") or {}, code, today)
                     if ohlc:
-                        hs_arr, ls_arr, cs_arr = ohlc
-                        hs_arr.append(q["high"]); ls_arr.append(q["low"]); cs_arr.append(q["close"])
-                        js = core.condition4_kdj_arr(hs_arr, ls_arr, cs_arr, 9)
-                        if len(js) >= 2 and js[-2] > 100 and js[-1] < js[-2]:
-                            reason, raw_px = "J高位回落", q["close"]
+                        hi_arr, lo_arr, cl_arr = ohlc
+                        hi_arr.append(q["high"]); lo_arr.append(q["low"]); cl_arr.append(q["close"])
+                        js = core.kdj_j_arr(hi_arr, lo_arr, cl_arr, 9)
+                        if len(js) >= 2 and js[-2] > j_hi and js[-1] < js[-2]:
+                            reason, raw_px = f"J高位回落(>{j_hi:.0f})", q["close"]
                 except Exception:
                     pass
         if reason is None and held >= max_hold:
@@ -661,12 +709,11 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
         pnl = (sell_px - buy_price) * shares - fee - buy_fee
         pnl_pct = pnl / (buy_price * shares + buy_fee) * 100
         del_positions.append((user_id, code))
-        ins_trades.append({
-            "user_id": user_id, "sell_date": today, "buy_date": buy_date,
-            "ts_code": code, "name": pos.get("name") or code, "shares": shares,
-            "buy_price": round(buy_price, 3), "sell_price": round(sell_px, 3),
+        trade_updates.append({
+            "user_id": user_id, "ts_code": code, "buy_date": buy_date_full,
+            "sell_date": sell_stamp, "sell_price": round(sell_px, 3),
             "pnl": round(pnl, 2), "pnl_pct": round(pnl_pct, 2),
-            "hold_days": held, "reason": reason,
+            "hold_days": held, "reason": "卖出:" + reason,
         })
         events.append(f"卖出 {code} {reason} @{sell_px:.2f} 盈亏{pnl:+.2f}")
     positions = remain
@@ -674,7 +721,9 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
     # 2) 共享实时信号买入（每 BUY_SCAN_INTERVAL 秒一次，避免频繁换手）
     #    短线纪律：退潮期不开新仓；主线不集中/试仓档位单票仓位上限减半；单笔风险 ≤ 总资金3%
     last_buy = float(p.get("_last_buy_ts") or 0)
-    risk_off = ("退潮" in stage) or (sent.get("prev_premium") is not None and sent["prev_premium"] < 0)
+    risk_off = bool(p.get("risk_off", True)) and (
+        ("退潮" in stage) or (sent.get("prev_premium") is not None and sent["prev_premium"] < 0)
+    )
     if not risk_off and time.time() - last_buy >= BUY_SCAN_INTERVAL and len(positions) < max_positions:
         # 本轮已卖出的标的当日不再买回，避免「高位滞涨卖出又立刻接回」
         held_codes = {x["ts_code"] for x in positions} | {code for _, code in del_positions}
@@ -683,7 +732,7 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
             for x in positions
         )
         pos_cap = position_pct * (0.5 if ("下沿" in stage or "试仓" in str(sent.get("position_band", ""))) else 1.0)
-        risk_cap = equity * 0.03 / max(stop_loss, 0.01)
+        risk_cap = equity * single_risk / 100.0 / max(stop_loss, 0.01)
         slots = min(max_new, max_positions - len(positions))
         bought = 0
         for sig in signals:
@@ -695,18 +744,18 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
             if short_rules:
                 z = zt_map.get(code) or {}
                 if z:
-                    # 打板盘口过滤：炸板≤1、封单/流通≥0.3%、换手5%–35%
-                    if int(z.get("zbc") or 0) > 1:
+                    # 打板盘口过滤（阈值可输入）：炸板≤max_broken、封单/流通≥min_seal、换手5%–35%
+                    if int(z.get("zbc") or 0) > max_broken:
                         continue
                     ltsz = float(z.get("ltsz") or 0)
-                    if ltsz > 0 and float(z.get("fund") or 0) / ltsz < 0.003:
+                    if ltsz > 0 and float(z.get("fund") or 0) / ltsz < min_seal:
                         continue
                     hs = float(z.get("hs") or 0)
                     if hs and not (5 <= hs <= 35):
                         continue
                 q = quotes.get(code) or {}
                 q_pct = float(q.get("pct_change") or 0)
-                if q_pct >= 9.5:
+                if p.get("no_chase_zt", True) and q_pct >= 9.5:
                     continue  # 已封涨停，不追排板，避免不可成交假设
             buy_px = sig["close"] * (1 + slippage)
             alloc = min(cash / max(1, slots - bought), equity * pos_cap, risk_cap)
@@ -725,7 +774,15 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
             ups_positions.append({
                 "user_id": user_id, "ts_code": code, "name": sig["name"],
                 "shares": shares, "buy_price": round(buy_px, 3), "buy_fee": round(fee, 2),
-                "buy_date": today, "source": sig["source"],
+                "buy_date": buy_stamp, "source": sig["source"],
+            })
+            # 买入也写入自动成交记录，sell_date 留空表示持仓中；卖出时回填同一行
+            ins_trades.append({
+                "user_id": user_id, "buy_date": buy_stamp, "sell_date": "",
+                "ts_code": code, "name": sig["name"], "shares": shares,
+                "buy_price": round(buy_px, 3), "sell_price": 0,
+                "pnl": 0, "pnl_pct": 0, "hold_days": 0,
+                "reason": "买入:" + sig["source"],
             })
             positions.append({"ts_code": code, "buy_price": buy_px, "shares": shares})
             events.append(f"买入 {code} {sig['name']} {shares}股 @{buy_px:.2f} ({sig['source']})")
@@ -750,6 +807,7 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
             "cash": round(cash, 2), "positions": len(positions),
         }],
         "trades": ins_trades,
+        "trade_updates": trade_updates,
         "positions_upsert": ups_positions,
         "positions_delete": del_positions,
     }
@@ -762,6 +820,26 @@ def flush_batch(changes):
     sb_upsert("sim_equity", changes["equity"], "user_id,trade_date")
     if changes["trades"]:
         sb_insert("sim_trades", changes["trades"])
+    # 卖出回填买入成交行；旧持仓无对应买入行时补写一条 SELL 记录
+    for u in (changes.get("trade_updates") or []):
+        uid_q = urllib.parse.quote(f'"{u["user_id"]}"')
+        code_q = urllib.parse.quote(f'"{u["ts_code"]}"')
+        bd_q = urllib.parse.quote(f'"{u["buy_date"]}"')
+        patch = {k: v for k, v in u.items() if k not in ("user_id", "ts_code", "buy_date")}
+        try:
+            patched = sb_request(
+                "PATCH",
+                f"sim_trades?user_id=eq.{uid_q}&ts_code=eq.{code_q}&buy_date=eq.{bd_q}&sell_date=eq.",
+                patch, prefer="return=representation",
+            )
+            if not patched:
+                sb_insert("sim_trades", [{
+                    "user_id": u["user_id"], "buy_date": u["buy_date"], "sell_date": u["sell_date"],
+                    "ts_code": u["ts_code"], "name": "", "shares": 0,
+                    "buy_price": 0, **patch,
+                }])
+        except Exception as e:
+            log(f"⚠️ 成交记录回填失败: {str(e)[:120]}")
     if changes["positions_upsert"]:
         sb_upsert("sim_positions", changes["positions_upsert"], "user_id,ts_code")
     # 按用户合并同用户的卖出代码，一次 DELETE 覆盖多只
@@ -840,6 +918,8 @@ def main():
                     wd.save_mainline(ml)
                     daily["sentiment"] = ml.get("sentiment") or {}
                     daily["mainline_names"] = ml.get("mainline_names") or []
+                    daily["hot_sector_names"] = [str(s.get("name") or "") for s in (ml.get("hot_sectors") or [])[:10]]
+                    daily["leader_codes"] = [str(r.get("code") or "") for r in (ml.get("top10_leaders") or [])]
                     daily["zt_map"] = ml.get("zt_map") or {}
                     last_mainline_ts = time.time()
                     log(f"市场主线已刷新: {ml.get('verdict')} | 情绪 {ml['sentiment']['stage']} | 仓位 {ml['sentiment']['position_band']}")
@@ -889,7 +969,7 @@ def main():
             # 共享信号：按用户参数签名去重，通常只算 1 次
             sig_cache = {}
             changes = {
-                "accounts": [], "equity": [], "trades": [],
+                "accounts": [], "equity": [], "trades": [], "trade_updates": [],
                 "positions_upsert": [], "positions_delete": [],
             }
             buy_count, sell_count = 0, 0
@@ -907,7 +987,7 @@ def main():
                     for k in changes:
                         changes[k].extend(ch[k])
                     buy_count += len(ch["positions_upsert"])
-                    sell_count += len(ch["trades"])
+                    sell_count += len(ch["trade_updates"])
                     for e in events:
                         log(f"[{acc['user_id'][:8]}] {e}")
                 except Exception as e:
