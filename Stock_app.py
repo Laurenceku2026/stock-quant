@@ -5393,6 +5393,7 @@ def run_user_screener(
     resonance_min=0,
     check_reduction=True,
     use_futu_live=True,
+    mainline_only=False,
 ):
     """执行用户自定义选股，返回 (results, stats)"""
     core = _load_signal_core()
@@ -5456,6 +5457,27 @@ def run_user_screener(
         except Exception as e:
             print(f"融合富途实时热点失败（降级为 Tushare 日线热点）: {e}")
 
+    if mainline_only:
+        # 只保留市场主线 / 热点板块 / 10大龙头 / 富途实时龙头成分
+        m = get_live_mainline()
+        allowed = set(m.get("mainline_names") or []) | {
+            str(s.get("name") or "") for s in (m.get("hot_sectors") or [])[:10]
+        }
+        allowed_codes = {str(r.get("code") or "") for r in (m.get("top10_leaders") or [])}
+        try:
+            for sec in get_futu_live_hot():
+                allowed.add(str(sec.get("sector_name") or ""))
+                if sec.get("leader_code"):
+                    allowed_codes.add(str(sec["leader_code"]))
+        except Exception:
+            pass
+        pool = {
+            c: e for c, e in pool.items()
+            if (set(e.get("hot_sectors") or set()) & allowed)
+            or c in allowed_codes or e.get("is_leader")
+        }
+        futu_live_count = len(pool)
+
     if not pool:
         return [], {"error": "候选池为空，请检查 Tushare 数据或放宽参数"}
 
@@ -5482,6 +5504,54 @@ def run_user_screener(
         "futu_live": futu_live_count,
     }
     return results, stats
+
+
+def render_short_term_rules_panel(results=None):
+    """短线买卖规则面板：六维打分 + 买点/卖点/止损/仓位纪律（与实时模拟盘共用）"""
+    m = get_live_mainline()
+    sent = m.get("sentiment") or {}
+    leaders = {str(r.get("code") or ""): r for r in (m.get("top10_leaders") or [])}
+    with st.expander("📐 短线买卖规则（六维打分 + 买卖条件 + 仓位纪律）", expanded=False):
+        st.caption(
+            f"情绪周期 **{sent.get('stage','未获取')}** ｜ 建议仓位 **{sent.get('position_band','未获取')}** ｜ "
+            f"单票上限 **{sent.get('single_cap','未获取')}** ｜ 封板率 **{sent.get('seal_rate','未获取')}%** ｜ "
+            f"昨涨停溢价 **{sent.get('prev_premium_txt','未获取')}**"
+        )
+        st.markdown(f"**主线判定：{m.get('verdict', '主线快照未就绪')}**")
+        if results:
+            rows = []
+            for r in results[:10]:
+                code = str(r.get("code") or "")
+                lead = leaders.get(code)
+                rows.append({
+                    "代码": code, "名称": r.get("name"),
+                    "六维评分": lead.get("score") if lead else "非当日涨停（未评分）",
+                    "分级": lead.get("grade") if lead else "5条件候选",
+                    "连板": lead.get("lbc") if lead else 0,
+                    "换手%": lead.get("turnover") if lead else "-",
+                    "封单/流通%": lead.get("seal_ratio") if lead else "-",
+                    "买点条件": lead.get("buy_cond") if lead else "主线内次日高开≥3%、放量突破且不封死",
+                    "止损": "-5%（单笔亏损≤总资金3%）",
+                })
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**✅ 买入条件**")
+            st.markdown(
+                "- 只做主线/热点板块内的核心标的（六维 ≥9 分核心，7–8 分备选，≤6 分剔除）\n"
+                "- 次日高开 ≥3%、早盘封板、炸板 ≤1 次、封单/流通 ≥0.5%、板块内 ≥2 只同步涨停\n"
+                "- 扫板（涨停前 1–2 档主动吃卖单）或回封打板；已封死不排板追高\n"
+                "- 退潮期或昨涨停溢价转负 → 不开新仓"
+            )
+        with c2:
+            st.markdown("**🛑 卖出与风控**")
+            st.markdown(
+                "- 高开 ≥5%：9:30–9:35 分两笔卖；高开 2%–5%：9:35 前站不稳分时均价线即走\n"
+                "- 平开/低开直接走；次日不涨停即走；硬止损 -5%，单笔亏损 ≤ 总资金 3%\n"
+                "- 高位换手 >15% 且涨幅 <3%、KDJ J 从 >100 回落、MACD 红柱缩短 → 减仓/清仓\n"
+                "- 不隔夜超过 1 个交易日；连亏 2 笔次日降档 50%，连亏 3 笔空仓 1 日"
+            )
+        st.caption("席位性质本次未获取，六维第5项按中性 1 分；以上为交易逻辑推演，不构成投资建议。")
 
 
 def render_user_screener():
@@ -5517,6 +5587,7 @@ def render_user_screener():
         if use_res:
             resonance_min = st.slider("最少共振周期数（满分4）", 2, 4, 3, key="scr_res_min")
         check_reduction = st.checkbox("排除近半年内股东减持", True, key="scr_chk_reduction")
+        mainline_only = st.checkbox("只做主线龙头（主线+热点板块+10大龙头成分内筛选）", False, key="scr_mainline_only")
 
     col_run, col_note = st.columns([1, 4], vertical_alignment="center")
     with col_run:
@@ -5537,7 +5608,7 @@ def render_user_screener():
                         reduction_days=reduction_days,
                         include_hot_sectors=inc_hot, include_leaders=inc_leader,
                         include_ma=inc_ma, resonance_min=resonance_min,
-                        check_reduction=check_reduction,
+                        check_reduction=check_reduction, mainline_only=mainline_only,
                     )
                     st.session_state["scr_results"] = res
                     st.session_state["scr_stats"] = stats
@@ -5570,7 +5641,8 @@ def render_user_screener():
     } for r in results])
     st.dataframe(df, use_container_width=True, hide_index=True)
 
-    st.caption("➕ 关注写入推荐股票池（需登录）；每日 18:00 自动筛选并推送到已绑定微信")
+    render_short_term_rules_panel(results)
+    st.caption("➕ 关注写入推荐股票池（需登录）；每日定时由 ECS 准时推送十大财经新闻 + 市场主线 + 热点板块 + 10大龙头 + 选股结果")
     for i, r in enumerate(results[:10]):
         c1, c2 = st.columns([5, 1], vertical_alignment="center")
         with c1:
@@ -5712,6 +5784,8 @@ def render_sim_params(prefix="sim", *, screen_expanded=False, risk_expanded=True
             commission_rate = st.number_input("佣金(‰，最低5元)", 0.0, 5.0, float(defaults.get("commission_rate", 0.00025)) * 1000, 0.05, key=f"{prefix}_comm") / 1000.0
             stamp_tax_rate = st.number_input("卖出印花税(‰)", 0.0, 5.0, float(defaults.get("stamp_tax_rate", 0.0005)) * 1000, 0.1, key=f"{prefix}_tax") / 1000.0
             t_plus_1 = st.checkbox("T+1 限制（A股）", bool(defaults.get("t_plus_1", True)), key=f"{prefix}_tplus1")
+            short_rules = st.checkbox("启用短线买卖规则（主线/退潮降档 + 盘口过滤 + 次日不涨停/J高位回落）",
+                                      bool(defaults.get("short_rules", True)), key=f"{prefix}_short_rules")
 
     screen_kwargs = {
         "hot_days": hot_days, "topn": topn, "max_members": max_members,
@@ -5729,6 +5803,7 @@ def render_sim_params(prefix="sim", *, screen_expanded=False, risk_expanded=True
         "buy_on": buy_on, "slippage_pct": slippage_pct,
         "commission_rate": commission_rate, "min_commission": 5.0,
         "stamp_tax_rate": stamp_tax_rate, "t_plus_1": t_plus_1,
+        "short_rules": short_rules,
     }
     return screen_kwargs, sim_kwargs
 
@@ -5779,8 +5854,17 @@ def _sim_reset_account(user_id, start_cash):
 def render_live_sim():
     """实时监控子 Tab：ECS 常驻引擎盘中每 30 秒共享扫描，满足条件自动买卖"""
     st.markdown("#### 🟢 实时模拟盘（ECS 自动买卖）")
-    st.caption("富途实时热点+实时龙头与 Tushare 日线双源融合；ECS 每 30 秒共享一次行情与信号、批量执行多用户账户，满足 5 条件即模拟买入，持仓触发止损/止盈/到期即自动卖出。关掉网页后仍继续运行。")
+    st.caption("富途实时热点+实时龙头、Tushare 日线双源融合 + 半年龙头短线买卖规则；ECS 每 30 秒共享一次行情与信号、批量执行多用户账户，盘中满足条件自动买卖，关掉网页后仍继续运行。")
+    render_mainline_summary_panel(compact=True)
     render_futu_live_hot_panel(compact=True)
+    m = get_live_mainline()
+    sent = m.get("sentiment") or {}
+    if sent:
+        st.caption(
+            f"📐 自动执行规则：情绪 {sent.get('stage','-')} → 仓位 {sent.get('position_band','-')}（单票上限 {sent.get('single_cap','-')}）；"
+            "退潮期/昨涨停溢价转负不开新仓；盘口过滤炸板≤1、封单/流通≥0.3%、换手5%–35%；"
+            "卖出：止损/止盈 → 高位换手>15%且涨幅<3% → 次日不涨停 → J高位回落 → 到期"
+        )
 
     if not st.session_state.get("authenticated"):
         st.info("请登录后配置并查看你的实时模拟账户。")
@@ -6050,20 +6134,35 @@ def save_wechat_push_setting(user_id, sendkey, enabled=True, send_times=None):
         return False, str(e)[:120]
 
 
-def build_test_push_message(news, results, buy_date="", params_desc=""):
-    """组装「测试推送」消息：当时十大财经新闻 + 用户选股结果"""
+def _load_mainline_core():
+    import os as _os, sys as _sys
+    root = _os.path.dirname(_os.path.abspath(__file__))
+    scripts = _os.path.join(root, "scripts")
+    if scripts not in _sys.path:
+        _sys.path.insert(0, scripts)
+    import mainline_core as _mc
+    return _mc
+
+
+def build_test_push_message(news, results, buy_date="", params_desc="", mainline=None):
+    """组装「推送」消息：十大财经新闻 + 市场主线 + 热点板块 + 10大龙头股 + 用户选股结果"""
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
-    lines = [f"### 📰 十大重点财经新闻（{now}）", ""]
-    if news:
-        for i, n in enumerate(news[:10], 1):
-            title = (n.get("title") or "").replace("|", "｜")
-            src = (n.get("source") or "未知来源").replace("|", "｜")
-            lines.append(f"{i}. [{title}]({n.get('link', '')})")
-            lines.append(f"> {n.get('topic', '')} · {src} · {n.get('pub_date', '')}")
-            lines.append("")
+    mc = _load_mainline_core()
+    m = mainline or get_live_mainline()
+    if m:
+        lines = [mc.build_wechat_block(m, include_leaders=True, include_news=True)]
     else:
-        lines.append("> 新闻暂时无法获取，请稍后在 App 重试")
-        lines.append("")
+        lines = [f"### 📰 十大重点财经新闻（{now}）", ""]
+        if news:
+            for i, n in enumerate(news[:10], 1):
+                title = (n.get("title") or "").replace("|", "｜")
+                src = (n.get("source") or "未知来源").replace("|", "｜")
+                lines.append(f"{i}. [{title}]({n.get('link', '')})")
+                lines.append(f"> {n.get('topic', '')} · {src} · {n.get('pub_date', '')}")
+                lines.append("")
+        else:
+            lines.append("> 新闻暂时无法获取，请稍后在 App 重试")
+            lines.append("")
     lines += ["---", "", f"### 🎯 用户选股结果（{params_desc or '默认5条件'}）", ""]
     if results:
         lines.append(f"信号日 {buy_date}，共 {len(results)} 只符合：")
@@ -6077,8 +6176,9 @@ def build_test_push_message(news, results, buy_date="", params_desc=""):
     else:
         lines.append("> 当前参数下暂无符合全部条件的股票，可在「用户选股」放宽参数后再测")
         lines.append("")
-    lines.append("---\n*仅供研究参考，不构成投资建议*")
-    return f"📰新闻+A股选股 {now[5:16]}"[:32], "\n\n".join(lines)
+    lines.append("---\n**执行纪律**：次日高开≥5% 9:30-9:35 分两笔卖；高开2%-5% 看9:35均价线；平/低开直接走；硬止损 -5%，单笔亏损 ≤ 总资金3%；高位换手>15%且涨幅<3%、KDJ J从>100回落减仓")
+    lines.append("\n*以上为交易逻辑推演，不构成投资建议，短线交易风险极高，请自行决策并严格控制仓位*")
+    return f"📰主线+选股 {now[5:16]}"[:32], "\n\n".join(lines)
 
 
 def render_wechat_push_settings():
@@ -6114,7 +6214,7 @@ def render_wechat_push_settings():
     if not selected_times:
         selected_times = ["09:00"]
     enabled = st.checkbox("开启每日微信提醒", value=bool(setting.get("enabled", True)), key="wx_enabled")
-    st.caption("点「推送」立即发送当下十大财经新闻 + 用户选股结果（选股基于最近交易日收盘日线，非盘中逐秒行情）；同一交易日多次定时推送内容相同")
+    st.caption("点「推送」立即发送十大财经新闻 + 市场主线 + 热点板块 + 10大龙头股 + 用户选股结果；每日定时推送由 ECS 准时执行（不再受 GitHub Actions 调度延迟影响）")
 
     c1, c2 = st.columns(2)
     with c1:
@@ -6134,8 +6234,22 @@ def render_wechat_push_settings():
             if not (sendkey or "").strip():
                 st.warning("请先填写 SendKey")
             else:
-                with st.spinner("正在汇总最新十大财经新闻与用户选股结果，首次约需 40–60 秒..."):
+                with st.spinner("正在汇总十大财经新闻 + 市场主线 + 热点板块 + 10大龙头 + 选股结果，首次约需 40–60 秒..."):
                     news = get_finance_news(limit=10)
+                    mainline = get_live_mainline()
+                    if not mainline:
+                        try:
+                            mc = _load_mainline_core()
+                            ml = mc.analyze(news=news)
+                            slim = {k: ml.get(k) for k in (
+                                "date", "verdict", "sentiment", "mainline", "hot_sectors",
+                                "top10_leaders", "amount_top10", "pct_top10", "news", "zt_map", "updated_at"
+                            )}
+                            slim["id"] = 1
+                            _sim_sb_upsert("live_mainline", [slim], "id")
+                            mainline = ml
+                        except Exception as e:
+                            print(f"即时主线分析失败（降级为仅新闻+选股）: {e}")
                     cached = st.session_state.get("scr_results") or []
                     if cached:
                         results = cached
@@ -6151,16 +6265,142 @@ def render_wechat_push_settings():
                             results, stats = [], {"error": str(e)[:120]}
                             buy_date, params_desc = "", "默认5条件"
                     core = _load_signal_core()
-                    title, desp = build_test_push_message(news, results, buy_date, params_desc)
+                    title, desp = build_test_push_message(news, results, buy_date, params_desc, mainline=mainline)
                     ok, msg = core.send_wechat(sendkey.strip(), title, desp)
                 if ok:
                     st.success(
-                        f"✅ 已推送：十大财经新闻（{len(news)}条）+ 选股结果（{len(results)}只），"
-                        "请查看微信「方糖 Connect」服务号"
+                        f"✅ 已推送：十大财经新闻（{len(news)}条）+ 市场主线 + 热点板块 + 10大龙头股 + "
+                        f"选股结果（{len(results)}只），请查看微信「方糖 Connect」服务号"
                     )
                     save_wechat_push_setting(user_id, sendkey.strip(), enabled, selected_times)
                 else:
                     st.error(f"推送失败：{msg}")
+
+
+# ==================== 市场主线总结（ECS 四层共振写入 Supabase，App 只读） ====================
+
+@st.cache_data(ttl=60)
+def get_live_mainline():
+    """读取 ECS 写入的最新市场主线快照（60秒缓存）"""
+    try:
+        rows = _sim_sb_get("live_mainline?select=*&id=eq.1&limit=1")
+        return rows[0] if rows else {}
+    except Exception:
+        return {}
+
+
+@st.cache_data(ttl=600)
+def _deepseek_mainline_note(snapshot_json):
+    """DeepSeek 仅做文字润色：只传入已核实事实，禁止新增数字或标的；失败返回空串降级"""
+    if not DEEPSEEK_API_KEY:
+        return ""
+    try:
+        import json as _json
+        import os as _os, sys as _sys
+        _scripts = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "scripts")
+        if _scripts not in _sys.path:
+            _sys.path.insert(0, _scripts)
+        import mainline_core as _mc
+        ok, text = _mc.deepseek_polish(
+            _json.loads(snapshot_json), DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL
+        )
+        return text if ok else ""
+    except Exception:
+        return ""
+
+
+def _mainline_json_for_llm(m):
+    """只保留可核实事实，供 DeepSeek 润色，不传推测"""
+    sent = m.get("sentiment") or {}
+    return json.dumps({
+        "date": m.get("date"), "verdict": m.get("verdict"),
+        "stage": sent.get("stage"), "position_band": sent.get("position_band"),
+        "seal_rate": sent.get("seal_rate"), "max_board": sent.get("max_board"),
+        "prev_premium": sent.get("prev_premium_txt"),
+        "mainline": (m.get("mainline") or {}).get("name"),
+        "hot_top3": [x.get("name") for x in (m.get("hot_sectors") or [])[:3]],
+        "leader_top3": [x.get("name") for x in (m.get("top10_leaders") or [])[:3]],
+    }, ensure_ascii=False)
+
+
+def render_mainline_summary_panel(compact=False):
+    """市场主线总结：四层共振 + 情绪周期 + 热点板块 + 10大龙头股 + 十大成交/涨幅"""
+    m = get_live_mainline()
+    if not m:
+        if not compact:
+            st.info("🎯 市场主线暂未就绪（ECS 引擎每 5 分钟刷新一次并写入 Supabase）；下方富途实时热点与 Tushare 日线热点仍可参考。")
+        return
+    sent = m.get("sentiment") or {}
+    verdict = m.get("verdict") or "主线未获取"
+    ml = m.get("mainline") or {}
+    updated = str(m.get("updated_at") or "")[11:19] or "--:--:--"
+    if compact:
+        st.caption(f"🎯 主线：{verdict} ｜ 情绪 {sent.get('stage','-')} ｜ 仓位 {sent.get('position_band','-')}")
+        return
+
+    c_title, c_src = st.columns([6, 4], vertical_alignment="center")
+    with c_title:
+        st.markdown("#### 🎯 市场主线总结（四层共振）")
+    with c_src:
+        st.caption(f"数据源：东财快讯+板块榜+涨停池+十大成交 · 更新 {updated} · 盘中每 5 分钟刷新")
+    st.caption("主线 = 新闻催化 × 板块合力 × 涨停梯队 × 大资金，至少 3 层且涨停梯队命中；情绪周期决定仓位，不硬凑主线")
+
+    note = _deepseek_mainline_note(_mainline_json_for_llm(m))
+    if note:
+        st.info(f"🤖 AI 解读（仅基于上述真实数据润色）：{note}")
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("情绪周期", sent.get("stage", "-"))
+    k2.metric("建议仓位", sent.get("position_band", "-"))
+    k3.metric("封板率", f"{sent.get('seal_rate', '-')}%")
+    k4.metric("最高连板", f"{sent.get('max_board', '-')} 板")
+    k5.metric("昨涨停溢价", sent.get("prev_premium_txt", "未获取"))
+    st.caption(
+        f"涨停 {sent.get('limit_up','-')} 家 / 炸板 {sent.get('broken_board','-')} 家 ｜ "
+        f"单票上限 {sent.get('single_cap','-')} ｜ 可做模式：{sent.get('mode','-')}"
+    )
+    st.markdown(f"**结论：{verdict}**")
+    if ml:
+        st.caption(
+            f"主线证据：新闻催化 {ml.get('c1',0)}/2 · 板块合力 {ml.get('c2',0)}/2 · "
+            f"涨停梯队 {ml.get('c3',0)}/2 · 大资金 {ml.get('c4',0)}/2 ｜ "
+            f"领涨 {ml.get('lead_name') or '--'} ｜ 涨停 {ml.get('zt_cnt',0)} 家"
+        )
+
+    with st.expander("🔥 热点板块 + 10大龙头股 + 十大成交/涨幅（点击展开）", expanded=False):
+        hot = m.get("hot_sectors") or []
+        if hot:
+            st.markdown("**热点板块（四层评分 TOP10）**")
+            st.dataframe(pd.DataFrame([{
+                "排名": i, "板块": s.get("name"), "类型": s.get("kind"),
+                "涨幅%": round(float(s.get("pct") or 0), 2),
+                "成交额(亿)": round(float(s.get("amount") or 0) / 1e8, 1),
+                "涨停家数": s.get("zt_cnt", 0), "最高连板": s.get("max_lbc", 0),
+                "领涨股": s.get("lead_name") or "--", "共振层数": f"{s.get('layers',0)}/4",
+            } for i, s in enumerate(hot[:10], 1)]), use_container_width=True, hide_index=True)
+        leaders = m.get("top10_leaders") or []
+        if leaders:
+            st.markdown("**🐂 10大龙头股（六维打分，满分12；≥9核心、7–8备选）**")
+            st.dataframe(pd.DataFrame([{
+                "代码": r.get("code"), "名称": r.get("name"), "题材": r.get("sector"),
+                "连板": r.get("lbc"), "评分": r.get("score"), "分级": r.get("grade"),
+                "换手%": r.get("turnover"), "封单(亿)": r.get("fund_yi"),
+                "封单/流通%": r.get("seal_ratio"), "流通(亿)": r.get("float_yi"),
+                "炸板": r.get("zbc"),
+                "买点": r.get("buy_cond"), "止损": r.get("stop_loss"),
+            } for r in leaders[:10]]), use_container_width=True, hide_index=True)
+            st.caption("注：席位性质本次未获取，六维第5项按中性 1 分；以上为交易逻辑推演，不构成投资建议。")
+        amt = m.get("amount_top10") or []
+        pct = m.get("pct_top10") or []
+        if amt or pct:
+            st.markdown("**📊 十大成交额 / 十大涨幅（交叉验证主线）**")
+            if amt:
+                st.caption("成交额TOP10：" + "、".join(
+                    f"{x['name']} ¥{float(x.get('amount') or 0)/1e8:.1f}亿({float(x.get('pct') or 0):+.2f}%)"
+                    for x in amt[:10]))
+            if pct:
+                st.caption("涨幅TOP10（已剔除ST）：" + "、".join(
+                    f"{x['name']} {float(x.get('pct') or 0):+.2f}%" for x in pct[:10]))
 
 
 @st.cache_data(ttl=60)
@@ -6375,6 +6615,9 @@ def render_market_brief():
 
         st.caption(f"📝 {indicators['summary_text']}")
         st.markdown("---")
+
+    # ==================== 市场主线总结（大盘技术分析之后、富途实时热点之前） ====================
+    render_mainline_summary_panel()
 
     # ==================== 富途实时热点 + 实时龙头（ECS 富途引擎） ====================
     render_futu_live_hot_panel()

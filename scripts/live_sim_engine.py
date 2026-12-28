@@ -32,8 +32,13 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# 兼容 .env 中使用 SUPABASE_STOCK_* 变量名
+os.environ.setdefault("SUPABASE_URL", os.environ.get("SUPABASE_STOCK_URL", ""))
+os.environ.setdefault("SUPABASE_SECRET_KEY", os.environ.get("SUPABASE_STOCK_SECRET_KEY", ""))
 import signal_core as core
 import futu_hot as fh
+import mainline_core as mc
+import wechat_dispatcher as wd
 
 BEIJING_TZ = timezone(timedelta(hours=8))
 CACHE_DIR = os.environ.get("SIM_CACHE_DIR", "/opt/ashare-live-sim/cache")
@@ -592,12 +597,16 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
     position_pct = min(1.0, max(0.05, float(p.get("position_pct", 0.20))))
     max_new = max(1, int(p.get("max_new_per_day", 2)))
     t_plus_1 = bool(p.get("t_plus_1", True))
+    short_rules = bool(p.get("short_rules", True))
+    zt_map = daily.get("zt_map") or {}
+    sent = daily.get("sentiment") or {}
+    stage = str(sent.get("stage") or "")
     events = []
     del_positions = []
     ins_trades = []
     ups_positions = []
 
-    # 1) 持仓退出判断（止损优先 > 止盈 > 到期）
+    # 1) 持仓退出判断（止损优先 > 止盈 > 短线拥挤度/不涨停 > 到期）
     remain = []
     for pos in positions:
         code = pos["ts_code"]
@@ -618,7 +627,27 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
             reason, raw_px = "止损", min(q["open"], stop_px)
         elif q["high"] >= target_px:
             reason, raw_px = "止盈", max(q["open"], target_px)
-        elif held >= max_hold:
+        elif short_rules:
+            # 短线卖出规则（半年 6654 次卖点事件实测有效）
+            z = zt_map.get(code) or {}
+            q_pct = float(q.get("pct_change") or 0)
+            hs = float(q.get("turnover_rate") or z.get("hs") or 0)
+            if hs > 15 and q_pct < 3:
+                reason, raw_px = "高位滞涨(换手>15%涨幅<3%)", q["close"]
+            elif held >= 1 and q["close"] > buy_price and q_pct < 9.5:
+                reason, raw_px = "次日不涨停", q["close"]
+            else:
+                try:
+                    ohlc = _extract_ohlc(daily.get("hist_compact") or {}, code, today)
+                    if ohlc:
+                        hs_arr, ls_arr, cs_arr = ohlc
+                        hs_arr.append(q["high"]); ls_arr.append(q["low"]); cs_arr.append(q["close"])
+                        js = core.condition4_kdj_arr(hs_arr, ls_arr, cs_arr, 9)
+                        if len(js) >= 2 and js[-2] > 100 and js[-1] < js[-2]:
+                            reason, raw_px = "J高位回落", q["close"]
+                except Exception:
+                    pass
+        if reason is None and held >= max_hold:
             reason, raw_px = "到期", q["close"]
         if reason is None:
             remain.append(pos)
@@ -643,13 +672,18 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
     positions = remain
 
     # 2) 共享实时信号买入（每 BUY_SCAN_INTERVAL 秒一次，避免频繁换手）
+    #    短线纪律：退潮期不开新仓；主线不集中/试仓档位单票仓位上限减半；单笔风险 ≤ 总资金3%
     last_buy = float(p.get("_last_buy_ts") or 0)
-    if time.time() - last_buy >= BUY_SCAN_INTERVAL and len(positions) < max_positions:
-        held_codes = {x["ts_code"] for x in positions}
+    risk_off = ("退潮" in stage) or (sent.get("prev_premium") is not None and sent["prev_premium"] < 0)
+    if not risk_off and time.time() - last_buy >= BUY_SCAN_INTERVAL and len(positions) < max_positions:
+        # 本轮已卖出的标的当日不再买回，避免「高位滞涨卖出又立刻接回」
+        held_codes = {x["ts_code"] for x in positions} | {code for _, code in del_positions}
         equity = cash + sum(
             quotes.get(x["ts_code"], {}).get("close", float(x["buy_price"])) * int(x["shares"])
             for x in positions
         )
+        pos_cap = position_pct * (0.5 if ("下沿" in stage or "试仓" in str(sent.get("position_band", ""))) else 1.0)
+        risk_cap = equity * 0.03 / max(stop_loss, 0.01)
         slots = min(max_new, max_positions - len(positions))
         bought = 0
         for sig in signals:
@@ -658,8 +692,24 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
             code = sig["code"]
             if code in held_codes:
                 continue
+            if short_rules:
+                z = zt_map.get(code) or {}
+                if z:
+                    # 打板盘口过滤：炸板≤1、封单/流通≥0.3%、换手5%–35%
+                    if int(z.get("zbc") or 0) > 1:
+                        continue
+                    ltsz = float(z.get("ltsz") or 0)
+                    if ltsz > 0 and float(z.get("fund") or 0) / ltsz < 0.003:
+                        continue
+                    hs = float(z.get("hs") or 0)
+                    if hs and not (5 <= hs <= 35):
+                        continue
+                q = quotes.get(code) or {}
+                q_pct = float(q.get("pct_change") or 0)
+                if q_pct >= 9.5:
+                    continue  # 已封涨停，不追排板，避免不可成交假设
             buy_px = sig["close"] * (1 + slippage)
-            alloc = min(cash / max(1, slots - bought), equity * position_pct)
+            alloc = min(cash / max(1, slots - bought), equity * pos_cap, risk_cap)
             shares = int(alloc / (buy_px * 1.001) // 100) * 100
             if shares < 100:
                 continue
@@ -764,10 +814,12 @@ def main():
         log(f"⚠️ 首次每日刷新失败（进入主循环重试）: {str(e)[:140]}")
         daily = {}
     daily["hist_compact"] = hist_compact or load_hist_compact()
-    log("常驻实时模拟盘引擎已启动（富途实时热点 + 共享信号 + 批量账户执行），等待交易时段...")
+    log("常驻实时模拟盘引擎已启动（富途实时热点 + 市场主线 + 短线买卖规则 + 准时微信推送），等待交易时段...")
 
     last_daily_day = daily.get("day")
     last_hot_ts = 0
+    last_mainline_ts = 0
+    last_push_slot = None
     last_hot_sectors = load_cache("live_hot_snapshot.json") or []
 
     while True:
@@ -776,6 +828,24 @@ def main():
         try:
             now = datetime.now(BEIJING_TZ)
             today = now.strftime("%Y%m%d")
+
+            # 微信准时推送：覆盖 08:30~18:00 共 9 个时段，靠 wechat_push_log 防重复
+            last_push_slot = wd.tick(last_push_slot)
+
+            # 市场主线刷新：盘中每 5 分钟、盘后每 30 分钟，写入 Supabase live_mainline
+            ml_interval = 300 if is_trading_now() else 1800
+            if time.time() - last_mainline_ts >= ml_interval:
+                try:
+                    ml = mc.analyze()
+                    wd.save_mainline(ml)
+                    daily["sentiment"] = ml.get("sentiment") or {}
+                    daily["mainline_names"] = ml.get("mainline_names") or []
+                    daily["zt_map"] = ml.get("zt_map") or {}
+                    last_mainline_ts = time.time()
+                    log(f"市场主线已刷新: {ml.get('verdict')} | 情绪 {ml['sentiment']['stage']} | 仓位 {ml['sentiment']['position_band']}")
+                except Exception as e:
+                    log(f"⚠️ 市场主线刷新异常: {str(e)[:140]}")
+                    last_mainline_ts = time.time()
             if daily.get("day") != today or last_daily_day != today:
                 daily = refresh_daily_data(force=True)
                 daily["hist_compact"] = load_hist_compact()

@@ -28,6 +28,7 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import signal_core as core
+import wechat_dispatcher as wd
 
 TOKEN = os.environ.get("TUSHARE_TOKEN", "").strip()
 ADMIN_SENDKEY = os.environ.get("SERVERCHAN_SENDKEY", "").strip()
@@ -94,61 +95,48 @@ def main():
     log(f"每日买点筛选开始 | {datetime.now(core.BEIJING_TZ).strftime('%Y-%m-%d %H:%M')} | slot={args.slot or '全部'} | dry_run={args.dry_run}")
     log("=" * 56)
 
-    sendkeys = fetch_subscribed_sendkeys(args.slot)
-    if args.test_push:
-        if args.dry_run:
-            log(f"dry-run: 将向 {len(sendkeys)} 个 SendKey 发送测试消息")
-            return
-        if not sendkeys:
-            log("❌ 没有任何已绑定的 SendKey")
-            return
-        ok_cnt = 0
-        for k in sendkeys:
-            ok, msg = core.send_wechat(k, "✅A股买点提醒绑定成功", "测试消息送达，每日收盘后将自动推送符合5条件的买点股票。")
-            ok_cnt += 1 if ok else 0
-        log(f"测试推送完成: {ok_cnt}/{len(sendkeys)} 成功")
-        return
-
+    # 检查今日是否为交易日（盘前/盘中 buy_date 为上一交易日，不能据此跳过）
+    today = datetime.now(core.BEIJING_TZ).strftime("%Y%m%d")
     trade_days = core.get_trade_days()
     if len(trade_days) < args.days:
         log(f"❌ 交易日不足: {len(trade_days)} < {args.days}")
         sys.exit(1)
-    buy_date = trade_days[-1]
-    log(f"买入/信号交易日: {buy_date}；共 {len(trade_days)} 个交易日")
-    today = datetime.now(core.BEIJING_TZ).strftime("%Y%m%d")
-    if buy_date != today and not args.dry_run and not args.force_push:
-        log(f"今日 {today} 非交易日（最近交易日 {buy_date}），跳过推送，避免重复提醒")
+    if today not in trade_days and not args.dry_run and not args.force_push:
+        log(f"今日 {today} 非交易日（最近交易日 {trade_days[-1]}），跳过推送")
         return
 
-    pool = core.build_candidate_pool(trade_days)
-    if not pool:
-        log("❌ 候选池为空")
-        sys.exit(1)
-
-    hist = core.fetch_history(trade_days, pool, args.days)
-    reduction_codes = core.get_reduction_codes(buy_date)
-    results = core.screen(hist, pool, reduction_codes)
-
-    log(f"✅ 5 条件全部满足: {len(results)} 只")
-    for i, r in enumerate(results, 1):
-        log(f"  {i}. {r['code']} {r['name']} | {r['close']:.2f} | {r['ma_desc']} | MACD红柱{r['macd_streak']}日 | J={r['j']:.1f} | {r['source']}")
-
-    if results:
-        title, desp = core.build_wechat_message(buy_date, results)
+    if args.test_push:
+        # 测试推送：完整内容（十大财经新闻 + 市场主线 + 热点板块 + 10大龙头 + 5条件选股）
+        users = wd.get_subscribed_users()
+        if ADMIN_SENDKEY:
+            users = list(users) + [{"user_id": "__admin__", "sendkey": ADMIN_SENDKEY}]
+        if not users:
+            log("❌ 没有任何已绑定的 SendKey")
+            return
+        mainline = wd.load_mainline() or core_mainline()
+        if not args.dry_run:
+            wd.save_mainline(mainline)
+        results, buy_date = wd._run_screen()
+        title, desp = wd.build_full_message(mainline, results, buy_date)
         if args.dry_run:
-            log("dry-run 模式，未推送微信")
-        elif sendkeys:
-            ok_cnt = 0
-            for k in sendkeys:
-                ok, _ = core.send_wechat(k, title, desp, logger=log)
-                ok_cnt += 1 if ok else 0
-            log(f"微信推送完成: {ok_cnt}/{len(sendkeys)} 成功")
-        else:
-            log("无已绑定 SendKey，跳过微信推送")
-    else:
-        log("今日无符合全部条件的股票，不推送")
+            log(f"dry-run: 将向 {len(users)} 位用户发送完整内容")
+            return
+        ok_cnt = 0
+        for u in users:
+            ok, _ = core.send_wechat((u.get("sendkey") or "").strip(), title, desp, logger=log)
+            ok_cnt += 1 if ok else 0
+        log(f"测试推送完成: {ok_cnt}/{len(users)} 成功")
+        return
 
+    # 正常/定时推送：与 ECS 共用 wechat_dispatcher，靠 wechat_push_log 防重复
+    slot = args.slot or "09:00"
+    wd.dispatch_slot(slot, dry_run=args.dry_run, force=args.force_push)
     log("=" * 56)
+
+
+def core_mainline():
+    import mainline_core as mc
+    return mc.analyze()
 
 
 if __name__ == "__main__":
