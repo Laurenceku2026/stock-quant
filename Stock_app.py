@@ -137,6 +137,27 @@ st.markdown("""
     .stMetric {
         text-align: center;
     }
+
+    /* 指标卡片：数值缩小并允许换行，避免「空头趋势」「发酵扩散下沿」「20%–30%」等长文本被省略号截断 */
+    [data-testid="stMetricLabel"] {
+        font-size: 0.82rem !important;
+    }
+    [data-testid="stMetricValueContainer"] {
+        overflow: visible !important;
+    }
+    [data-testid="stMetricValue"],
+    [data-testid="stMetricValue"] * {
+        font-size: 1.25rem !important;
+        line-height: 1.25 !important;
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
+        word-break: break-word !important;
+    }
+    [data-testid="stMetricDelta"] {
+        font-size: 0.8rem !important;
+        white-space: normal !important;
+    }
     
     .signal-s { color: #ff4b4b; font-weight: bold; }
     .signal-a { color: #ff6b6b; font-weight: bold; }
