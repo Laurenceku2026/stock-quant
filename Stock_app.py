@@ -6808,119 +6808,347 @@ def render_market_brief():
     # ==================== 富途实时热点 + 实时龙头（ECS 富途引擎） ====================
     render_futu_live_hot_panel()
 
-    # ==================== 热点板块管理（双Tab） ====================
-    # ==================== 热点板块管理（双Tab） ====================
-    with st.container():
-        # 三个Tab：真热点(多周期共振) / 单日热度榜 / 我的热点板块
-        tab_true, tab_hot, tab_my = st.tabs(["🔥 真热点(多周期)", "📊 单日热度TOP10", "⭐ 我的热点板块"])
+    # ==================== 口径说明（默认折起，进入简报即可看到） ====================
+    with st.expander("📖 三套热点口径怎么读（点击展开）", expanded=False):
+        st.markdown(
+            "- **① 市场主线总结（东财四层共振，盘中每 5 分钟）**：定方向、定仓位、定 10 大龙头，是买卖规则的唯一准绳。\n"
+            "- **② 富途实时热点 TOP15（富途 OpenD，盘中每 60 秒）**：实时验证主线热度与龙头强弱，盘中最快。\n"
+            "- **③ 日线热度与自选板块（Tushare 日线，每日收盘后）**：真热点看多周期持续性、过滤一日游；单日榜做当日复盘；我的板块与龙头股关注是自选观察池。**不用于盘中打板决策**。"
+        )
 
-        # ==================== Tab0: 真热点(多周期共振) ====================
-        with tab_true:
-            st.caption("短(1周)+中(1月)+长(半年)共振识别真热点，已剔除「昨日涨停/权重股」等伪概念。共振4/4=四个周期都在前50%，持续性最强。")
-            with st.spinner("正在计算多周期真热点..."):
-                true_hot = get_true_hot_sectors(limit=10)
-            if true_hot:
-                st.markdown(f"**数据截止交易日：{true_hot[0].get('trade_date', '--')}**")
-                for idx, s in enumerate(true_hot, 1):
-                    with st.container(border=True):
-                        c1, c2, c3, c4 = st.columns([2.2, 1, 1.4, 1.4])
-                        with c1:
-                            res = s.get('resonance', 0)
-                            badge = "🟢真热" if res >= 3 else "🟡待确认"
-                            st.markdown(f"**{idx}. {s['name']}** {badge}")
-                            st.caption(f"共振 {res}/4 周期")
-                        with c2:
-                            st.markdown(f"真热度 **{s['true_heat']:.0f}**")
-                            st.caption(f"当日 {s['pct_chg']:+.2f}%")
-                        with c3:
-                            st.caption(
-                                f"周 {s['s_week']:.0f} / 月 {s['s_month']:.0f}\n"
-                                f"半年 {s['s_half']:.0f}"
-                            )
-                        with c4:
-                            st.caption(f"领涨: {s.get('leading_name') or '--'}")
-                            lcode = s.get('leading_code', '')
-                            if lcode and guard_button("➕关注", key=f"truehot_add_{idx}_{s['code']}"):
-                                _code = lcode if lcode.endswith(('.SH','.SZ')) else lcode
-                                ok, msg = add_to_recommended_pool(
-                                    st.session_state.user_id, _code, s.get('leading_name',''),
-                                    source="真热点", score=s['true_heat'],
-                                    access_token=st.session_state.get("access_token"))
-                                (st.success if ok else st.error)(msg)
-                st.caption("💡 真热度=日30%+周35%+月35%分位；半年周期用于过滤「一日游」。此为概率参考，非投资建议。")
-            else:
-                st.info("真热点数据暂不可用（需 Tushare 接口权限），可看右侧「单日热度TOP10」。")
+    # ==================== 日线热度与自选板块（盘后复盘辅助，默认折起） ====================
+    with st.expander("📚 日线热度与自选板块（真热点多周期 / 单日TOP10 / 我的板块 / 龙头股关注 · 盘后辅助）", expanded=False):
+        with st.container():
+            # 三个Tab：真热点(多周期共振) / 单日热度榜 / 我的热点板块
+            tab_true, tab_hot, tab_my = st.tabs(["🔥 真热点(多周期)", "📊 单日热度TOP10", "⭐ 我的热点板块"])
 
-        # ==================== Tab1: 市场热度TOP10 ====================
-        with tab_hot:
-            st.caption("基于最近交易日市场数据的板块热度排名（每日可手动刷新）")
-            st.caption("说明：此列表 = 系统热度榜 + 你「我的热点板块」中关注的板块合并，因此条目可能多于10个；下方已按热度分排序并只展示前10名。")
+            # ==================== Tab0: 真热点(多周期共振) ====================
+            with tab_true:
+                with st.expander("📖 什么是「真热点(多周期)」？（点击展开）", expanded=False):
+                    st.markdown(
+                        "**定义**：用 Tushare 日线对板块做 4 周期分位共振（短 1 周、中 1 月、长半年 + 当日），"
+                        "剔除「昨日涨停/权重股」等伪概念；**真热度 = 日 30% + 周 35% + 月 35%** 分位，"
+                        "共振 4/4 表示四个周期都在前 50%，用于**过滤一日游、验证持续性**。\n\n"
+                        "**与上方两块的差别**：市场主线（东财四层共振，5 分钟）定当日方向与仓位；"
+                        "富途实时热点（60 秒）看盘中实时强弱；本区是**收盘后日线口径**，用于复盘与波段筛选，"
+                        "不作为盘中打板依据。"
+                    )
+                with st.spinner("正在计算多周期真热点..."):
+                    true_hot = get_true_hot_sectors(limit=10)
+                if true_hot:
+                    st.markdown(f"**数据截止交易日：{true_hot[0].get('trade_date', '--')}**")
+                    for idx, s in enumerate(true_hot, 1):
+                        with st.container(border=True):
+                            c1, c2, c3, c4 = st.columns([2.2, 1, 1.4, 1.4])
+                            with c1:
+                                res = s.get('resonance', 0)
+                                badge = "🟢真热" if res >= 3 else "🟡待确认"
+                                st.markdown(f"**{idx}. {s['name']}** {badge}")
+                                st.caption(f"共振 {res}/4 周期")
+                            with c2:
+                                st.markdown(f"真热度 **{s['true_heat']:.0f}**")
+                                st.caption(f"当日 {s['pct_chg']:+.2f}%")
+                            with c3:
+                                st.caption(
+                                    f"周 {s['s_week']:.0f} / 月 {s['s_month']:.0f}\n"
+                                    f"半年 {s['s_half']:.0f}"
+                                )
+                            with c4:
+                                st.caption(f"领涨: {s.get('leading_name') or '--'}")
+                                lcode = s.get('leading_code', '')
+                                if lcode and guard_button("➕关注", key=f"truehot_add_{idx}_{s['code']}"):
+                                    _code = lcode if lcode.endswith(('.SH','.SZ')) else lcode
+                                    ok, msg = add_to_recommended_pool(
+                                        st.session_state.user_id, _code, s.get('leading_name',''),
+                                        source="真热点", score=s['true_heat'],
+                                        access_token=st.session_state.get("access_token"))
+                                    (st.success if ok else st.error)(msg)
+                    st.caption("💡 概率参考，非投资建议。")
+                else:
+                    st.info("真热点数据暂不可用（需 Tushare 接口权限），可看右侧「单日热度TOP10」。")
+
+            # ==================== Tab1: 市场热度TOP10 ====================
+            with tab_hot:
+                st.caption("基于最近交易日市场数据的板块热度排名（每日可手动刷新）")
+                st.caption("说明：此列表 = 系统热度榜 + 你「我的热点板块」中关注的板块合并，因此条目可能多于10个；下方已按热度分排序并只展示前10名。")
             
-            # 刷新按钮
-            col1, col2, col3 = st.columns([2, 1, 2])
-            with col2:
-                if guard_button("🔄 刷新热度", key="refresh_main_hot", use_container_width=True):
-                    with st.spinner("正在获取最新板块热度..."):
-                        # 调用 Tushare 获取最新数据并更新数据库
-                        success, msg = merge_and_save_user_hot_sectors(
+                # 刷新按钮
+                col1, col2, col3 = st.columns([2, 1, 2])
+                with col2:
+                    if guard_button("🔄 刷新热度", key="refresh_main_hot", use_container_width=True):
+                        with st.spinner("正在获取最新板块热度..."):
+                            # 调用 Tushare 获取最新数据并更新数据库
+                            success, msg = merge_and_save_user_hot_sectors(
+                                st.session_state.user_id,
+                                st.session_state.get("access_token")
+                            )
+                            if success:
+                                st.success("热度数据已更新")
+                                st.rerun()
+                            else:
+                                st.error(msg)
+            
+                # 从数据库读取用户的市场热度TOP10（source='system'）
+                user_hot_sectors = get_user_hot_sectors_from_db(
+                    st.session_state.user_id,
+                    st.session_state.get("access_token")
+                )
+            
+                # 筛选出 system 来源的板块，按热度分降序，严格只取前10名
+                system_hot_sectors = [s for s in user_hot_sectors if s.get('source') == 'system'] if user_hot_sectors else []
+                system_hot_sectors = sorted(
+                    system_hot_sectors,
+                    key=lambda s: s.get('hot_score', 0) or 0,
+                    reverse=True
+                )[:10]
+
+                # 游客无个人缓存，直接展示公开的系统热度榜（与登录用户可见内容一致）
+                if not system_hot_sectors and not st.session_state.get("authenticated"):
+                    public_hot = get_system_hot_sectors_from_tushare(limit=10)
+                    system_hot_sectors = [
+                        {
+                            "sector_name": s.get("name", ""),
+                            "sector_code": s.get("code", ""),
+                            "hot_score": s.get("hot_score", 50),
+                            "pct_chg": s.get("pct_chg", 0),
+                            "leading_name": s.get("leading_name", "--"),
+                        }
+                        for s in public_hot
+                    ]
+            
+                # 获取当前用户的预设板块名称列表（用于判断是否已添加）
+                preset_sectors = get_user_preset_sectors_from_db(
+                    st.session_state.user_id,
+                    st.session_state.get("access_token")
+                )
+                preset_names = [s.get('sector_name') for s in preset_sectors] if preset_sectors else []
+            
+                if system_hot_sectors:
+                    # 显示热度数据，每个板块带添加按钮（包含涨跌幅和领涨股）
+                    for idx, sector in enumerate(system_hot_sectors):
+                        with st.container(border=True):
+                            col1, col2, col3, col4, col5 = st.columns([2, 1, 1.5, 1.5, 1])
+                        
+                            with col1:
+                                st.markdown(f"**{idx+1}. {sector.get('sector_name', '')}**")
+                        
+                            with col2:
+                                hot_score = sector.get('hot_score', 50)
+                                st.markdown(f"热度: **{hot_score:.0f}**分")
+                        
+                            with col3:
+                                pct_chg = sector.get('pct_chg', 0)
+                                if pct_chg > 0:
+                                    pct_display = f"🟢 +{pct_chg:.2f}%"
+                                elif pct_chg < 0:
+                                    pct_display = f"🔴 {pct_chg:.2f}%"
+                                else:
+                                    pct_display = f"⚪ 0.00%"
+                                st.markdown(pct_display)
+                        
+                            with col4:
+                                leading_name = sector.get('leading_name', '--')
+                                st.caption(f"领涨: {leading_name}")
+                        
+                            with col5:
+                                sector_name = sector.get('sector_name', '')
+                                if sector_name in preset_names:
+                                    st.success("✅ 已添加")
+                                else:
+                                    if guard_button("➕ 添加", key=f"add_hot_main_{idx}_{sector_name}"):
+                                        success, msg = add_user_preset_sector(
+                                            st.session_state.user_id,
+                                            sector_name,
+                                            sector.get('sector_code', ''),
+                                            st.session_state.get("access_token")
+                                        )
+                                        if success:
+                                            st.success(msg)
+                                            st.rerun()
+                                        else:
+                                            st.error(msg)
+                
+                    st.caption("💡 热度分计算方式：涨10%得100分，跌10%得0分，中性50分")
+                    st.caption("📌 点击刷新按钮可获取最新市场热度数据，点击添加可将板块加入「我的热点板块」")
+                else:
+                    st.info("暂无热度数据，请点击刷新按钮获取")
+            
+                st.markdown("---")
+        
+            #-----------
+            # ==================== Tab2: 我的热点板块 ====================
+            with tab_my:
+                st.caption("你自己选的关注板块，用于「龙头股关注」与日线热度筛选；盘中短线决策以市场主线与富途实时热点为准")
+            
+                # 刷新按钮（手动更新缓存数据）
+                col_refresh1, col_refresh2, col_refresh3 = st.columns([3, 1, 3])
+                with col_refresh2:
+                    if guard_button("🔄 刷新板块数据", key="refresh_tab2_data", use_container_width=True):
+                        with st.spinner("正在获取最新板块数据..."):
+                            # 调用 merge_and_save_user_hot_sectors 更新缓存
+                            success, msg = merge_and_save_user_hot_sectors(
+                                st.session_state.user_id,
+                                st.session_state.get("access_token")
+                            )
+                            if success:
+                                st.success("板块数据已更新")
+                                st.rerun()
+                            else:
+                                st.error(f"更新失败: {msg}")
+            
+                # 获取最新的预设板块列表
+                preset_sectors = get_user_preset_sectors_from_db(
+                    st.session_state.user_id, 
+                    st.session_state.get("access_token")
+                )
+            
+                if not preset_sectors:
+                    # 修复：原逻辑每次为空都写库并 st.rerun()，游客 user_id=None 写不进库、
+                    # 读回仍为空 → 无限 rerun 死循环，页面一直"加载数据中"且永远走不到后面的
+                    # 财经新闻模块。改为：游客直接本地默认展示；登录用户一会话只尝试恢复一次。
+                    default_sectors = ["CPO概念", "人工智能", "半导体", "算力", "机器人"]
+                    is_authed = bool(st.session_state.get("authenticated"))
+                    if is_authed and not st.session_state.get("_preset_restore_attempted", False):
+                        st.session_state["_preset_restore_attempted"] = True
+                        for sector_name in default_sectors:
+                            add_user_preset_sector(
+                                st.session_state.user_id,
+                                sector_name,
+                                sector_name,
+                                st.session_state.get("access_token")
+                            )
+                        preset_sectors = get_user_preset_sectors_from_db(
                             st.session_state.user_id,
                             st.session_state.get("access_token")
                         )
-                        if success:
-                            st.success("热度数据已更新")
+                        if preset_sectors:
                             st.rerun()
-                        else:
-                            st.error(msg)
+                    if not preset_sectors:
+                        # 本地兜底展示，绝不写库、绝不 rerun
+                        preset_sectors = [{"sector_name": s, "sector_code": s} for s in default_sectors]
             
-            # 从数据库读取用户的市场热度TOP10（source='system'）
-            user_hot_sectors = get_user_hot_sectors_from_db(
-                st.session_state.user_id,
-                st.session_state.get("access_token")
-            )
+                # 从缓存读取板块热度数据（不再实时调用 Tushare）
+                user_hot_sectors = get_user_hot_sectors_from_db(
+                    st.session_state.user_id,
+                    st.session_state.get("access_token")
+                )
             
-            # 筛选出 system 来源的板块，按热度分降序，严格只取前10名
-            system_hot_sectors = [s for s in user_hot_sectors if s.get('source') == 'system'] if user_hot_sectors else []
-            system_hot_sectors = sorted(
-                system_hot_sectors,
-                key=lambda s: s.get('hot_score', 0) or 0,
-                reverse=True
-            )[:10]
-
-            # 游客无个人缓存，直接展示公开的系统热度榜（与登录用户可见内容一致）
-            if not system_hot_sectors and not st.session_state.get("authenticated"):
-                public_hot = get_system_hot_sectors_from_tushare(limit=10)
-                system_hot_sectors = [
-                    {
-                        "sector_name": s.get("name", ""),
-                        "sector_code": s.get("code", ""),
-                        "hot_score": s.get("hot_score", 50),
-                        "pct_chg": s.get("pct_chg", 0),
-                        "leading_name": s.get("leading_name", "--"),
-                    }
-                    for s in public_hot
-                ]
+                # 创建板块名称到数据的映射（从缓存中获取）
+                sector_cache_map = {}
+                if user_hot_sectors:
+                    for s in user_hot_sectors:
+                        sector_cache_map[s.get('sector_name')] = {
+                            "hot_score": s.get('hot_score', 50),
+                            "pct_chg": s.get('pct_chg', 0),
+                            "leading_name": s.get('leading_name', '--')
+                        }
             
-            # 获取当前用户的预设板块名称列表（用于判断是否已添加）
-            preset_sectors = get_user_preset_sectors_from_db(
-                st.session_state.user_id,
-                st.session_state.get("access_token")
-            )
-            preset_names = [s.get('sector_name') for s in preset_sectors] if preset_sectors else []
+                # 添加板块区域（带搜索的下拉菜单）
+                st.markdown("**➕ 添加板块**")
             
-            if system_hot_sectors:
-                # 显示热度数据，每个板块带添加按钮（包含涨跌幅和领涨股）
-                for idx, sector in enumerate(system_hot_sectors):
-                    with st.container(border=True):
-                        col1, col2, col3, col4, col5 = st.columns([2, 1, 1.5, 1.5, 1])
-                        
+                # 获取所有可选板块（从缓存中获取，不调用 Tushare）
+                all_sectors = get_user_hot_sectors_from_db(
+                    st.session_state.user_id,
+                    st.session_state.get("access_token")
+                )
+                # 筛选出 system 来源的板块作为可选列表
+                system_sectors = [s for s in all_sectors if s.get('source') == 'system'] if all_sectors else []
+            
+                if not system_sectors:
+                    # 降级使用预置板块名称
+                    system_sectors = [
+                        {"name": "CPO概念", "code": "BK1128.DC"},
+                        {"name": "人工智能", "code": "BK0800.DC"},
+                        {"name": "半导体", "code": "BK0800.DC"},
+                        {"name": "算力", "code": "BK0800.DC"},
+                        {"name": "机器人", "code": "BK0800.DC"}
+                    ]
+            
+                sector_options = [s.get('sector_name') if isinstance(s, dict) else s for s in system_sectors]
+            
+                # 过滤掉已添加的
+                preset_names = [s.get('sector_name') for s in preset_sectors] if preset_sectors else []
+                available_options = [opt for opt in sector_options if opt not in preset_names]
+            
+                if available_options:
+                    col1, col2 = st.columns([3, 1])
+                    with col1:
+                        selected_sector = st.selectbox(
+                            "搜索并选择板块",
+                            options=available_options,
+                            key="add_sector_main",
+                            help="输入关键词搜索板块"
+                        )
+                    with col2:
+                        if guard_button("➕ 添加到列表", key="add_sector_btn_main", use_container_width=True):
+                            if len(preset_sectors) >= 20:
+                                st.warning("热点板块已达上限（20个）")
+                            else:
+                                success, msg = add_user_preset_sector(
+                                    st.session_state.user_id,
+                                    selected_sector,
+                                    selected_sector,
+                                    st.session_state.get("access_token")
+                                )
+                                if success:
+                                    st.success(msg)
+                                    st.rerun()
+                                else:
+                                    st.error(msg)
+                else:
+                    st.info("所有板块都已添加")
+            
+                st.markdown("---")
+            
+                # 显示当前热点板块列表（带表头）
+                if preset_sectors:
+                    display_sectors = []
+                    for sector in preset_sectors:
+                        sector_name = sector.get('sector_name')
+                        cache_info = sector_cache_map.get(sector_name, {"hot_score": 50, "pct_chg": 0, "leading_name": "--"})
+                    
+                        display_sectors.append({
+                            "sector_name": sector_name,
+                            "sector_code": sector.get('sector_code', ''),
+                            "hot_score": cache_info.get("hot_score", 50),
+                            "pct_chg": cache_info.get("pct_chg", 0),
+                            "leading_name": cache_info.get("leading_name", "--")
+                        })
+                    # 按热度分排序
+                    display_sectors.sort(key=lambda x: x.get('hot_score', 50), reverse=True)
+                
+                    st.markdown(f"**当前热点板块（共 {len(display_sectors)} 个）**")
+                    st.caption("💡 热度分计算方式：涨10%得100分，跌10%得0分，中性50分")
+                
+                    # 表头
+                    col1, col2, col3, col4, col5 = st.columns([0.5, 2.5, 1.2, 1.8, 1])
+                    with col1:
+                        st.markdown("**#**")
+                    with col2:
+                        st.markdown("**板块**")
+                    with col3:
+                        st.markdown("**热度**")
+                    with col4:
+                        st.markdown("**涨跌 / 领涨股**")
+                    with col5:
+                        st.markdown("**操作**")
+                
+                    st.divider()
+                
+                    # 显示数据行
+                    for idx, sector in enumerate(display_sectors):
+                        col1, col2, col3, col4, col5 = st.columns([0.5, 2.5, 1.2, 1.8, 1])
+                    
                         with col1:
-                            st.markdown(f"**{idx+1}. {sector.get('sector_name', '')}**")
-                        
+                            st.write(f"{idx+1}.")
+                    
                         with col2:
-                            hot_score = sector.get('hot_score', 50)
-                            st.markdown(f"热度: **{hot_score:.0f}**分")
-                        
+                            st.write(f"**{sector.get('sector_name')}**")
+                    
                         with col3:
+                            st.write(f"{sector.get('hot_score', 50):.0f}分")
+                    
+                        with col4:
                             pct_chg = sector.get('pct_chg', 0)
                             if pct_chg > 0:
                                 pct_display = f"🟢 +{pct_chg:.2f}%"
@@ -6928,329 +7156,117 @@ def render_market_brief():
                                 pct_display = f"🔴 {pct_chg:.2f}%"
                             else:
                                 pct_display = f"⚪ 0.00%"
-                            st.markdown(pct_display)
                         
-                        with col4:
                             leading_name = sector.get('leading_name', '--')
-                            st.caption(f"领涨: {leading_name}")
-                        
+                            if leading_name != '--':
+                                st.write(f"{pct_display} | {leading_name}")
+                            else:
+                                st.write(pct_display)
+                    
                         with col5:
-                            sector_name = sector.get('sector_name', '')
-                            if sector_name in preset_names:
-                                st.success("✅ 已添加")
-                            else:
-                                if guard_button("➕ 添加", key=f"add_hot_main_{idx}_{sector_name}"):
-                                    success, msg = add_user_preset_sector(
-                                        st.session_state.user_id,
-                                        sector_name,
-                                        sector.get('sector_code', ''),
-                                        st.session_state.get("access_token")
-                                    )
-                                    if success:
-                                        st.success(msg)
-                                        st.rerun()
-                                    else:
-                                        st.error(msg)
-                
-                st.caption("💡 热度分计算方式：涨10%得100分，跌10%得0分，中性50分")
-                st.caption("📌 点击刷新按钮可获取最新市场热度数据，点击添加可将板块加入「我的热点板块」")
-            else:
-                st.info("暂无热度数据，请点击刷新按钮获取")
-            
-            st.markdown("---")
-        
-        #-----------
-        # ==================== Tab2: 我的热点板块 ====================
-        with tab_my:
-            st.caption("这些板块将用于推荐股票池的评分计算")
-            
-            # 刷新按钮（手动更新缓存数据）
-            col_refresh1, col_refresh2, col_refresh3 = st.columns([3, 1, 3])
-            with col_refresh2:
-                if guard_button("🔄 刷新板块数据", key="refresh_tab2_data", use_container_width=True):
-                    with st.spinner("正在获取最新板块数据..."):
-                        # 调用 merge_and_save_user_hot_sectors 更新缓存
-                        success, msg = merge_and_save_user_hot_sectors(
-                            st.session_state.user_id,
-                            st.session_state.get("access_token")
-                        )
-                        if success:
-                            st.success("板块数据已更新")
-                            st.rerun()
-                        else:
-                            st.error(f"更新失败: {msg}")
-            
-            # 获取最新的预设板块列表
-            preset_sectors = get_user_preset_sectors_from_db(
-                st.session_state.user_id, 
-                st.session_state.get("access_token")
-            )
-            
-            if not preset_sectors:
-                # 修复：原逻辑每次为空都写库并 st.rerun()，游客 user_id=None 写不进库、
-                # 读回仍为空 → 无限 rerun 死循环，页面一直"加载数据中"且永远走不到后面的
-                # 财经新闻模块。改为：游客直接本地默认展示；登录用户一会话只尝试恢复一次。
-                default_sectors = ["CPO概念", "人工智能", "半导体", "算力", "机器人"]
-                is_authed = bool(st.session_state.get("authenticated"))
-                if is_authed and not st.session_state.get("_preset_restore_attempted", False):
-                    st.session_state["_preset_restore_attempted"] = True
-                    for sector_name in default_sectors:
-                        add_user_preset_sector(
-                            st.session_state.user_id,
-                            sector_name,
-                            sector_name,
-                            st.session_state.get("access_token")
-                        )
-                    preset_sectors = get_user_preset_sectors_from_db(
-                        st.session_state.user_id,
-                        st.session_state.get("access_token")
-                    )
-                    if preset_sectors:
-                        st.rerun()
-                if not preset_sectors:
-                    # 本地兜底展示，绝不写库、绝不 rerun
-                    preset_sectors = [{"sector_name": s, "sector_code": s} for s in default_sectors]
-            
-            # 从缓存读取板块热度数据（不再实时调用 Tushare）
-            user_hot_sectors = get_user_hot_sectors_from_db(
-                st.session_state.user_id,
-                st.session_state.get("access_token")
-            )
-            
-            # 创建板块名称到数据的映射（从缓存中获取）
-            sector_cache_map = {}
-            if user_hot_sectors:
-                for s in user_hot_sectors:
-                    sector_cache_map[s.get('sector_name')] = {
-                        "hot_score": s.get('hot_score', 50),
-                        "pct_chg": s.get('pct_chg', 0),
-                        "leading_name": s.get('leading_name', '--')
-                    }
-            
-            # 添加板块区域（带搜索的下拉菜单）
-            st.markdown("**➕ 添加板块**")
-            
-            # 获取所有可选板块（从缓存中获取，不调用 Tushare）
-            all_sectors = get_user_hot_sectors_from_db(
-                st.session_state.user_id,
-                st.session_state.get("access_token")
-            )
-            # 筛选出 system 来源的板块作为可选列表
-            system_sectors = [s for s in all_sectors if s.get('source') == 'system'] if all_sectors else []
-            
-            if not system_sectors:
-                # 降级使用预置板块名称
-                system_sectors = [
-                    {"name": "CPO概念", "code": "BK1128.DC"},
-                    {"name": "人工智能", "code": "BK0800.DC"},
-                    {"name": "半导体", "code": "BK0800.DC"},
-                    {"name": "算力", "code": "BK0800.DC"},
-                    {"name": "机器人", "code": "BK0800.DC"}
-                ]
-            
-            sector_options = [s.get('sector_name') if isinstance(s, dict) else s for s in system_sectors]
-            
-            # 过滤掉已添加的
-            preset_names = [s.get('sector_name') for s in preset_sectors] if preset_sectors else []
-            available_options = [opt for opt in sector_options if opt not in preset_names]
-            
-            if available_options:
-                col1, col2 = st.columns([3, 1])
-                with col1:
-                    selected_sector = st.selectbox(
-                        "搜索并选择板块",
-                        options=available_options,
-                        key="add_sector_main",
-                        help="输入关键词搜索板块"
-                    )
-                with col2:
-                    if guard_button("➕ 添加到列表", key="add_sector_btn_main", use_container_width=True):
-                        if len(preset_sectors) >= 20:
-                            st.warning("热点板块已达上限（20个）")
-                        else:
-                            success, msg = add_user_preset_sector(
-                                st.session_state.user_id,
-                                selected_sector,
-                                selected_sector,
-                                st.session_state.get("access_token")
-                            )
-                            if success:
-                                st.success(msg)
-                                st.rerun()
-                            else:
-                                st.error(msg)
-            else:
-                st.info("所有板块都已添加")
-            
-            st.markdown("---")
-            
-            # 显示当前热点板块列表（带表头）
-            if preset_sectors:
-                display_sectors = []
-                for sector in preset_sectors:
-                    sector_name = sector.get('sector_name')
-                    cache_info = sector_cache_map.get(sector_name, {"hot_score": 50, "pct_chg": 0, "leading_name": "--"})
-                    
-                    display_sectors.append({
-                        "sector_name": sector_name,
-                        "sector_code": sector.get('sector_code', ''),
-                        "hot_score": cache_info.get("hot_score", 50),
-                        "pct_chg": cache_info.get("pct_chg", 0),
-                        "leading_name": cache_info.get("leading_name", "--")
-                    })
-                # 按热度分排序
-                display_sectors.sort(key=lambda x: x.get('hot_score', 50), reverse=True)
-                
-                st.markdown(f"**当前热点板块（共 {len(display_sectors)} 个）**")
-                st.caption("💡 热度分计算方式：涨10%得100分，跌10%得0分，中性50分")
-                
-                # 表头
-                col1, col2, col3, col4, col5 = st.columns([0.5, 2.5, 1.2, 1.8, 1])
-                with col1:
-                    st.markdown("**#**")
-                with col2:
-                    st.markdown("**板块**")
-                with col3:
-                    st.markdown("**热度**")
-                with col4:
-                    st.markdown("**涨跌 / 领涨股**")
-                with col5:
-                    st.markdown("**操作**")
-                
-                st.divider()
-                
-                # 显示数据行
-                for idx, sector in enumerate(display_sectors):
-                    col1, col2, col3, col4, col5 = st.columns([0.5, 2.5, 1.2, 1.8, 1])
-                    
-                    with col1:
-                        st.write(f"{idx+1}.")
-                    
-                    with col2:
-                        st.write(f"**{sector.get('sector_name')}**")
-                    
-                    with col3:
-                        st.write(f"{sector.get('hot_score', 50):.0f}分")
-                    
-                    with col4:
-                        pct_chg = sector.get('pct_chg', 0)
-                        if pct_chg > 0:
-                            pct_display = f"🟢 +{pct_chg:.2f}%"
-                        elif pct_chg < 0:
-                            pct_display = f"🔴 {pct_chg:.2f}%"
-                        else:
-                            pct_display = f"⚪ 0.00%"
-                        
-                        leading_name = sector.get('leading_name', '--')
-                        if leading_name != '--':
-                            st.write(f"{pct_display} | {leading_name}")
-                        else:
-                            st.write(pct_display)
-                    
-                    with col5:
-                        if guard_button("🗑️", key=f"del_main_{sector.get('sector_name')}_{idx}"):
-                            success, msg = delete_user_preset_sector(
-                                st.session_state.user_id,
-                                sector.get('sector_name'),
-                                st.session_state.get("access_token")
-                            )
-                            if success:
-                                st.success(msg)
-                                st.rerun()
-                            else:
-                                st.error(msg)
-            else:
-                st.info("暂无热点板块，请从上方添加")
-            
-            # 提示上限
-            if len(preset_sectors) >= 20:
-                st.warning("⚠️ 热点板块已达上限（20个）")
-    # ====================End of Tab2: 我的热点板块 ====================
-
-    # ==================== 龙头股关注模块（三栏：我关注的 / 当前热门 / 真热点板块） ====================
-    with st.container():
-        # 标题与刷新按钮同一行，按钮靠最右
-        col_title, col_refresh = st.columns([9, 1], vertical_alignment="center")
-        with col_title:
-            st.markdown("#### 🎯 龙头股关注")
-        with col_refresh:
-            if guard_button("🔄 刷新龙头股", key="refresh_leader_stocks", use_container_width=True):
-                with st.spinner("正在重新计算龙头股..."):
-                    success, msg = refresh_leader_stocks_for_user(
-                        st.session_state.user_id, st.session_state.get("access_token"))
-                (st.success if success else st.error)(msg)
-                if success:
-                    st.rerun()
-        st.caption("分三类查看：您关注的板块龙头、当前市场热门龙头、来自多周期真热点板块的龙头")
-
-        def _leader_card(sector, name, pct, code="", tag="", key_suffix=""):
-            with st.container(border=True):
-                st.markdown(f"**{sector}** {tag}")
-                st.markdown(f"### {name}")
-                if pct is None:
-                    st.caption("涨跌: --")
-                elif pct > 0:
-                    st.caption(f"🟢 +{pct:.2f}%")
-                elif pct < 0:
-                    st.caption(f"🔴 {pct:.2f}%")
+                            if guard_button("🗑️", key=f"del_main_{sector.get('sector_name')}_{idx}"):
+                                success, msg = delete_user_preset_sector(
+                                    st.session_state.user_id,
+                                    sector.get('sector_name'),
+                                    st.session_state.get("access_token")
+                                )
+                                if success:
+                                    st.success(msg)
+                                    st.rerun()
+                                else:
+                                    st.error(msg)
                 else:
-                    st.caption("⚪ 0.00%")
-                # key 必须全局唯一：三个 Tab 可能出现相同板块+龙头，需带 Tab 与序号前缀
-                _btn_key = f"lead_add_{key_suffix or 'x'}_{sector}_{name}"
-                if code and guard_button("➕关注", key=_btn_key):
-                    ok, msg = add_to_recommended_pool(
-                        st.session_state.user_id, code, name, source="龙头关注",
-                        access_token=st.session_state.get("access_token"))
-                    (st.success if ok else st.error)(msg)
+                    st.info("暂无热点板块，请从上方添加")
+            
+                # 提示上限
+                if len(preset_sectors) >= 20:
+                    st.warning("⚠️ 热点板块已达上限（20个）")
+        # ====================End of Tab2: 我的热点板块 ====================
 
-        tab_mine, tab_now, tab_true = st.tabs(["⭐ 我关注的", "🔥 当前市场热门", "💎 来自真热点板块"])
+        # ==================== 龙头股关注模块（三栏：我关注的 / 当前热门 / 真热点板块） ====================
+        with st.container():
+            # 标题与刷新按钮同一行，按钮靠最右
+            col_title, col_refresh = st.columns([9, 1], vertical_alignment="center")
+            with col_title:
+                st.markdown("#### 🎯 龙头股关注")
+            with col_refresh:
+                if guard_button("🔄 刷新龙头股", key="refresh_leader_stocks", use_container_width=True):
+                    with st.spinner("正在重新计算龙头股..."):
+                        success, msg = refresh_leader_stocks_for_user(
+                            st.session_state.user_id, st.session_state.get("access_token"))
+                    (st.success if success else st.error)(msg)
+                    if success:
+                        st.rerun()
+            st.caption("日线口径 · 分三类查看：您关注的板块龙头、当前市场热门龙头、来自多周期真热点板块的龙头（盘后复盘用，非盘中打板依据）")
 
-        # ---- 栏1：我关注的板块龙头（从缓存） ----
-        with tab_mine:
-            leader_stocks = get_leader_stocks_from_cache(
-                st.session_state.user_id, st.session_state.get("access_token"))
-            if leader_stocks:
-                cols = st.columns(2)
-                for i, item in enumerate(leader_stocks):
-                    with cols[i % 2]:
-                        _leader_card(item.get('sector_name', ''), item.get('leader_name', '--'),
-                                     item.get('leader_pct', 0), tag="(我的)", key_suffix=f"mine_{i}")
-                last_update = leader_stocks[0].get('calculated_at', '')
-                if last_update:
-                    st.caption(f"📅 更新: {last_update[:16]}")
-            else:
-                st.info("暂无数据，请先在「我的热点板块」添加板块并点击「刷新龙头股」")
+            def _leader_card(sector, name, pct, code="", tag="", key_suffix=""):
+                with st.container(border=True):
+                    st.markdown(f"**{sector}** {tag}")
+                    st.markdown(f"### {name}")
+                    if pct is None:
+                        st.caption("涨跌: --")
+                    elif pct > 0:
+                        st.caption(f"🟢 +{pct:.2f}%")
+                    elif pct < 0:
+                        st.caption(f"🔴 {pct:.2f}%")
+                    else:
+                        st.caption("⚪ 0.00%")
+                    # key 必须全局唯一：三个 Tab 可能出现相同板块+龙头，需带 Tab 与序号前缀
+                    _btn_key = f"lead_add_{key_suffix or 'x'}_{sector}_{name}"
+                    if code and guard_button("➕关注", key=_btn_key):
+                        ok, msg = add_to_recommended_pool(
+                            st.session_state.user_id, code, name, source="龙头关注",
+                            access_token=st.session_state.get("access_token"))
+                        (st.success if ok else st.error)(msg)
 
-        # ---- 栏2：当前市场热门龙头（单日榜） ----
-        with tab_now:
-            with st.spinner("获取当日热门龙头..."):
-                now_hot = get_system_hot_sectors_from_tushare(limit=10)
-            if now_hot:
-                cols = st.columns(2)
-                for i, s in enumerate(now_hot):
-                    with cols[i % 2]:
-                        _leader_card(s.get('name', ''), s.get('leading_name') or '--',
-                                     s.get('pct_chg'), s.get('leading_stock', ''), tag="(当日)",
-                                     key_suffix=f"now_{i}")
-            else:
-                st.info("当日热门龙头暂不可用（需 Tushare 接口权限）")
+            tab_mine, tab_now, tab_true = st.tabs(["⭐ 我关注的", "🔥 当前市场热门", "💎 来自真热点板块"])
 
-        # ---- 栏3：来自真热点板块的龙头（多周期共振） ----
-        with tab_true:
-            with st.spinner("获取真热点板块龙头..."):
-                true_hot = get_true_hot_sectors(limit=10)
-            if true_hot:
-                st.caption("这些板块在短/中/长周期均居前，龙头持续性更强")
-                cols = st.columns(2)
-                for i, s in enumerate(true_hot):
-                    with cols[i % 2]:
-                        _leader_card(s.get('name', ''), s.get('leading_name') or '--',
-                                     s.get('pct_chg'), s.get('leading_code', ''),
-                                     tag=f"(共振{s.get('resonance',0)}/4)", key_suffix=f"true_{i}")
-            else:
-                st.info("真热点数据暂不可用")
+            # ---- 栏1：我关注的板块龙头（从缓存） ----
+            with tab_mine:
+                leader_stocks = get_leader_stocks_from_cache(
+                    st.session_state.user_id, st.session_state.get("access_token"))
+                if leader_stocks:
+                    cols = st.columns(2)
+                    for i, item in enumerate(leader_stocks):
+                        with cols[i % 2]:
+                            _leader_card(item.get('sector_name', ''), item.get('leader_name', '--'),
+                                         item.get('leader_pct', 0), tag="(我的)", key_suffix=f"mine_{i}")
+                    last_update = leader_stocks[0].get('calculated_at', '')
+                    if last_update:
+                        st.caption(f"📅 更新: {last_update[:16]}")
+                else:
+                    st.info("暂无数据，请先在「我的热点板块」添加板块并点击「刷新龙头股」")
 
-        st.markdown("---")
+            # ---- 栏2：当前市场热门龙头（单日榜） ----
+            with tab_now:
+                with st.spinner("获取当日热门龙头..."):
+                    now_hot = get_system_hot_sectors_from_tushare(limit=10)
+                if now_hot:
+                    cols = st.columns(2)
+                    for i, s in enumerate(now_hot):
+                        with cols[i % 2]:
+                            _leader_card(s.get('name', ''), s.get('leading_name') or '--',
+                                         s.get('pct_chg'), s.get('leading_stock', ''), tag="(当日)",
+                                         key_suffix=f"now_{i}")
+                else:
+                    st.info("当日热门龙头暂不可用（需 Tushare 接口权限）")
+
+            # ---- 栏3：来自真热点板块的龙头（多周期共振） ----
+            with tab_true:
+                with st.spinner("获取真热点板块龙头..."):
+                    true_hot = get_true_hot_sectors(limit=10)
+                if true_hot:
+                    st.caption("这些板块在短/中/长周期均居前，龙头持续性更强")
+                    cols = st.columns(2)
+                    for i, s in enumerate(true_hot):
+                        with cols[i % 2]:
+                            _leader_card(s.get('name', ''), s.get('leading_name') or '--',
+                                         s.get('pct_chg'), s.get('leading_code', ''),
+                                         tag=f"(共振{s.get('resonance',0)}/4)", key_suffix=f"true_{i}")
+                else:
+                    st.info("真热点数据暂不可用")
+
+            st.markdown("---")
 
 # ==================End of 龙头股关注模块（三栏） ====================
 
@@ -7327,8 +7343,8 @@ def render_recommended_pool():
     leaders = m.get("top10_leaders") or []
     scr_results = st.session_state.get("scr_results") or []
     manual = get_recommended_pool(st.session_state.user_id, st.session_state.get("access_token"))
-    # 手动自选严格只认用户自己添加的记录；系统自动推荐(ai)/选股关注(screener)不混入
-    manual = [s for s in manual if s.get("source") == "user"]
+    # 手动自选 = 用户主动添加/关注的所有记录；仅排除系统旧自动推荐(ai)，用户没点过就为空
+    manual = [s for s in manual if s.get("source") != "ai"]
 
     col_title, col_refresh = st.columns([9, 1], vertical_alignment="center")
     with col_title:
@@ -7342,7 +7358,7 @@ def render_recommended_pool():
         f"🎯 主线内候选观察池｜{m.get('verdict') or '主线快照未就绪'} ｜ 情绪 **{sent.get('stage', '-')}** · "
         f"仓位 **{sent.get('position_band', '-')}** · 单票上限 **{sent.get('single_cap', '-')}**"
     )
-    st.caption("来源：当日 10 大龙头（六维评分）+ 🎯 用户选股结果（5条件 + 只做主线龙头）+ 手动自选（仅用户自己添加，未添加则为空）；已移除系统固定预置与旧自动推荐。买点/卖点执行见「⚡ 实操信号」与「💼 实时模拟盘」。")
+    st.caption("来源：当日 10 大龙头（六维评分）+ 🎯 用户选股结果（5条件 + 只做主线龙头）+ 手动自选（你点「➕关注/添加」才有，未选则为空）；已移除系统固定预置与旧自动推荐。买点/卖点执行见「⚡ 实操信号」与「💼 实时模拟盘」。")
     # 进入本 Tab 即可看到（默认折起），不放在页面最下方
     render_short_term_rules_panel(rules=rules)
 
