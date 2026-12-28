@@ -5574,7 +5574,8 @@ def _format_sim_table(rows, kind="positions"):
     """隐藏 user_id 并美化持仓/成交表；buydate 带时间"""
     if not rows:
         return pd.DataFrame()
-    df = pd.DataFrame(rows).drop(columns=[c for c in ("user_id",) if c in df.columns])
+    df = pd.DataFrame(rows)
+    df = df.drop(columns=[c for c in ("user_id",) if c in df.columns])
     if "buy_date" in df.columns:
         df["buy_date"] = df["buy_date"].map(_fmt_sim_date)
     if "sell_date" in df.columns:
