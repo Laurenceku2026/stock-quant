@@ -7292,7 +7292,8 @@ def render_recommended_pool():
     leaders = m.get("top10_leaders") or []
     scr_results = st.session_state.get("scr_results") or []
     manual = get_recommended_pool(st.session_state.user_id, st.session_state.get("access_token"))
-    manual = [s for s in manual if s.get("source") != "ai"]
+    # 手动自选严格只认用户自己添加的记录；系统自动推荐(ai)/选股关注(screener)不混入
+    manual = [s for s in manual if s.get("source") == "user"]
 
     col_title, col_refresh = st.columns([9, 1], vertical_alignment="center")
     with col_title:
@@ -7306,7 +7307,7 @@ def render_recommended_pool():
         f"🎯 主线内候选观察池｜{m.get('verdict') or '主线快照未就绪'} ｜ 情绪 **{sent.get('stage', '-')}** · "
         f"仓位 **{sent.get('position_band', '-')}** · 单票上限 **{sent.get('single_cap', '-')}**"
     )
-    st.caption("来源：当日 10 大龙头（六维评分）+ 🎯 用户选股结果（5条件 + 只做主线龙头）+ 手动自选；已移除与主线无关的静态预置推荐。买点/卖点执行见「⚡ 实操信号」与「💼 实时模拟盘」。")
+    st.caption("来源：当日 10 大龙头（六维评分）+ 🎯 用户选股结果（5条件 + 只做主线龙头）+ 手动自选（仅用户自己添加，未添加则为空）；已移除系统固定预置与旧自动推荐。买点/卖点执行见「⚡ 实操信号」与「💼 实时模拟盘」。")
 
     col1, col2 = st.columns([3, 1], vertical_alignment="center")
     with col1:
@@ -8969,12 +8970,14 @@ def render_main_app():
         # 初始化各模块权重
         init_all_module_weights()
 
-    # 主页面分 6 个 Tab（顺序与用户确认一致）
-    tab_news, tab_brief, tab_pool, tab_analysis, tab_backtest, tab_sim = st.tabs([
+    # 主页面 8 个独立平铺 Tab（顺序与用户确认一致）
+    tab_news, tab_brief, tab_pool, tab_screener, tab_analysis, tab_signals, tab_backtest, tab_sim = st.tabs([
         "📰 十大重点财经新闻",
         "📊 市场简报",
-        "⭐ 推荐股票池 / 🎯 用户选股",
-        "🔍 个股分析 / ⚡ 实操信号",
+        "⭐ 推荐股票池",
+        "🎯 用户选股",
+        "🔍 个股分析",
+        "⚡ 实操信号",
         "🧪 回测功能",
         "💼 实时模拟盘",
     ])
@@ -8986,18 +8989,16 @@ def render_main_app():
         render_market_brief()
 
     with tab_pool:
-        sub_pool, sub_screener = st.tabs(["⭐ 推荐股票池", "🎯 用户选股"])
-        with sub_pool:
-            render_recommended_pool()
-        with sub_screener:
-            render_user_screener()
+        render_recommended_pool()
+
+    with tab_screener:
+        render_user_screener()
 
     with tab_analysis:
-        sub_stock, sub_signals = st.tabs(["🔍 个股分析", "⚡ 实操信号"])
-        with sub_stock:
-            render_stock_analysis()
-        with sub_signals:
-            render_live_signals()
+        render_stock_analysis()
+
+    with tab_signals:
+        render_live_signals()
 
     with tab_backtest:
         render_backtest()
