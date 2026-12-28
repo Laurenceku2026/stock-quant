@@ -7431,7 +7431,7 @@ def render_recommended_pool():
                     st.rerun()
 
     if manual:
-        col1, col2 = st.columns([1, 3])
+        col1, col2 = st.columns([1, 3], vertical_alignment="center")
         with col1:
             if guard_button("🗑️ 清空自选", key="clear_pool", use_container_width=True):
                 for s in manual:
@@ -7442,32 +7442,23 @@ def render_recommended_pool():
                     )
                 st.rerun()
         with col2:
-            if guard_button("📋 自选移到回测池", key="move_to_backtest", use_container_width=True):
-                for s in manual:
-                    add_to_backtest_pool(st.session_state.user_id, s["stock_code"], s.get("stock_name", ""), st.session_state.get("access_token"))
-                    supabase_request(
-                        "DELETE", "recommended_pool",
-                        params=f"id=eq.{s['id']}",
-                        access_token=st.session_state.get("access_token")
-                    )
-                st.success(f"已将{len(manual)}只自选股移到回测池")
-                st.rerun()
+            st.caption("历史参数验证见「💼 实时模拟盘 → 📈 历史回溯模拟」，与选股/实操信号共用同一套主线与短线买卖规则。")
 
 
 # ==================== 模块3：个股分析 ====================
 
 def render_stock_analysis():
-    """个股分析模块（K线图连续显示版 + 独立权重配置）"""
-    # 标题与权重按钮同一行，按钮靠最右
-    col_title, col_weight = st.columns([9, 1], vertical_alignment="center")
-    with col_title:
-        st.markdown(f"### {t()['module3_title']}")
-    with col_weight:
-        render_weight_config_popover("stock_analysis", "个股分析")
-    
+    """个股分析：主线龙头体检 + 短线买卖点核查（与主线/选股/实操信号/模拟盘同源）"""
+    st.markdown("### 🔍 个股分析（主线龙头体检 + 买卖点核查）")
+    st.caption("定位：先看主线归属与六维分级，再核短线买点/卖点；日线技术指标仅作辅助，不再给独立技术评分与建议仓位。")
     last_update = get_last_update_time("stock_analysis")
     st.caption(f"📅 最后更新: {last_update}")
-    
+
+    m = get_live_mainline()
+    rules = get_effective_rules()
+    sent = m.get("sentiment") or {}
+    leaders = {_norm_code(x.get("code")): x for x in (m.get("top10_leaders") or [])}
+
     col1, col2, col3 = st.columns([2, 1, 3])
     with col1:
         stock_code = st.text_input(
@@ -7491,44 +7482,45 @@ def render_stock_analysis():
                         st.rerun()
                 else:
                     st.error(formatted)
-    
+
     if st.session_state.get("analyze_code"):
         stock_code = st.session_state.analyze_code
-        stock_name = st.session_state.get("analyze_name", "")
-        st.markdown(f"### 📈 正在分析: **{stock_code}** ({stock_name})")   
-        
-        # 获取个股分析模块的独立权重
-        module_weights = get_module_weights("stock_analysis")
-        
-        with st.spinner("正在分析..."):
-            score_result = get_cached_stock_score(stock_code, stock_name)
-            # 重新计算得分（使用模块独立权重）
+        stock_name = st.session_state.get("analyze_name", "") or get_stock_name_from_tushare(stock_code)
+        st.markdown(f"### 📈 正在分析: **{stock_code}** ({stock_name})")
+
+        lead = leaders.get(_norm_code(stock_code))
+        stage = str(sent.get("stage") or "")
+        risk_off = bool(rules.get("risk_off", True)) and (
+            ("退潮" in stage) or (sent.get("prev_premium") is not None and float(sent.get("prev_premium")) < 0)
+        )
+        with st.spinner("正在读取日线..."):
             df = get_cached_stock_data(stock_code, days=60)
-            if not df.empty:
-                tech_result = calculate_technical_score(df, module_weights)
-                score_result["total_score"] = tech_result["score"]
-                score_result["level"] = tech_result["level"]
-                for lvl, config in SIGNAL_LEVELS.items():
-                    if score_result["total_score"] >= config["min_score"]:
-                        score_result["action"] = config["action"]
-                        score_result["position"] = config["position"]
-                        break
-                score_result["tech_score"] = tech_result["score"]
-                score_result["tech_details"] = tech_result["details"]
-                score_result["reasons"] = generate_score_reasons(score_result["total_score"])
-        
-        level = score_result["level"]
-        color = SIGNAL_LEVELS.get(level, {}).get("color", "#888888")
-        
-        col1, col2, col3, col4 = st.columns(4)
-        with col1:
-            st.metric("综合得分", f"{score_result['total_score']:.0f}")
-        with col2:
-            st.metric("信号等级", level)
-        with col3:
-            st.metric("操作建议", score_result["action"])
-        with col4:
-            st.metric("建议仓位", score_result["position"])
+
+        m1, m2, m3, m4 = st.columns(4)
+        with m1:
+            st.metric("主线归属", f"{lead['grade']} {lead['score']:.0f}/12" if lead else "非当日10大龙头")
+        with m2:
+            st.metric("情绪周期", stage or "-")
+        with m3:
+            st.metric("单票上限", sent.get("single_cap") or "-")
+        with m4:
+            st.metric("操作结论", "⛔ 退潮禁开新仓" if risk_off else ("🟡 待买点触发" if lead else "⚪ 仅复盘观察"))
+
+        if lead:
+            st.info(
+                f"**{lead['name']}（{lead['code']}）** · 板块 **{lead.get('sector','-')}** · "
+                f"**{lead.get('lbc',0)}板** · 换手 **{lead.get('turnover','-')}%** · "
+                f"封单/流通 **{lead.get('seal_ratio','-')}%** · 炸板 **{lead.get('zbc','-')}** 次 ｜ "
+                f"买点：{lead.get('buy_cond','-')}｜止损：{lead.get('stop_loss','-')}"
+            )
+        else:
+            st.warning("该股不在当日主线 10 大龙头内；按「只做主线龙头」规则不进入买点候选，以下仅作日线复盘观察。")
+
+        # 与选股/实操信号/实时模拟盘同一套短线买卖规则（进入即可见，默认折起）
+        render_short_term_rules_panel(
+            results=[{"code": _norm_code(stock_code), "name": stock_name}],
+            rules=rules,
+        )
 
         # 实时盘中行情（Tushare rt_k）
         rt = get_realtime_quotes([stock_code])
@@ -7596,27 +7588,26 @@ def render_stock_analysis():
             
             st.plotly_chart(fig, use_container_width=True)
         
-        # 雷达图
-        fig = go.Figure(data=go.Scatterpolar(
-            r=[
-                score_result['total_score'],
-                score_result['tech_score'],
-                score_result['total_score'] * 0.9,
-                score_result['total_score'] * 0.85
-            ],
-            theta=["综合评分", "技术指标", "趋势强度", "资金关注"],
-            fill='toself',
-            marker=dict(color=color)
-        ))
-        fig.update_layout(
-            polar=dict(radialaxis=dict(visible=True, range=[0, 100])),
-            height=300,
-            margin=dict(l=40, r=40, t=20, b=20)
-        )
-        st.plotly_chart(fig, use_container_width=True)
-        
-        with st.expander("📊 技术指标详情"):
-            tech_details = score_result.get("tech_details", {})
+        # 六维龙头雷达（仅当日主线 10 大龙头有六维数据）
+        if lead and lead.get("dims"):
+            dims = list(lead["dims"])[:6]
+            dims += [0] * (6 - len(dims))
+            fig = go.Figure(data=go.Scatterpolar(
+                r=dims,
+                theta=["题材硬度", "连板身位", "换手承接", "封单结构", "席位性质", "流通盘/流动性"],
+                fill='toself',
+                marker=dict(color='#ff4b4b' if lead.get("grade") == "核心" else '#ffaa00')
+            ))
+            fig.update_layout(
+                title=f"六维龙头打分：{lead['score']:.0f}/12（{lead.get('grade','-')}，席位未获取按中性1分）",
+                polar=dict(radialaxis=dict(visible=True, range=[0, 2])),
+                height=320,
+                margin=dict(l=40, r=40, t=45, b=20)
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+        with st.expander("📊 日线技术指标详情（辅助复盘）"):
+            tech_details = calculate_technical_score(df, get_module_weights("stock_analysis")).get("details", {}) if not df.empty else {}
             if tech_details:
                 detail_df = pd.DataFrame([
                     {"指标": "MACD", "得分": f"{tech_details.get('macd', 50):.0f}"},
@@ -7629,25 +7620,12 @@ def render_stock_analysis():
             else:
                 st.caption("暂无详细技术指标数据")
         
-        with st.expander("💡 AI投资建议"):
-            st.markdown(f"""
-            **{score_result['stock_code']} ({score_result['stock_name']})**
-            
-            **信号等级**: {level}级 - {score_result['action']}
-            
-            **建议仓位**: {score_result['position']}
-            
-            **关键理由**: {score_result.get('reasons', '暂无')}
-            
-            ⚠️ 以上仅供参考，不构成投资建议。
-            """)
-        
-        col1, col2 = st.columns(2)
+        col1, col2 = st.columns([3, 1])
         with col1:
-            if guard_button("➕ 添加到推荐池", use_container_width=True):
+            if guard_button("➕ 添加到推荐池（手动自选）", use_container_width=True):
                 success, msg = add_to_recommended_pool(
-                    st.session_state.user_id, stock_code, score_result['stock_name'], source="user",
-                    score=score_result["total_score"],
+                    st.session_state.user_id, stock_code, stock_name, source="user",
+                    score=lead.get("score") if lead else None,
                     access_token=st.session_state.get("access_token")
                 )
                 if success:
@@ -7655,19 +7633,9 @@ def render_stock_analysis():
                 else:
                     st.error(msg)
         with col2:
-            if guard_button("📋 添加到回测池", use_container_width=True):
-                success, msg = add_to_backtest_pool(
-                    st.session_state.user_id, stock_code, score_result['stock_name'],
-                    access_token=st.session_state.get("access_token")
-                )
-                if success:
-                    st.success(msg)
-                else:
-                    st.error(msg)
-        
-        if guard_button("清除", key="clear_analyze"):
-            st.session_state.analyze_code = ""
-            st.rerun()
+            if guard_button("清除", key="clear_analyze", use_container_width=True):
+                st.session_state.analyze_code = ""
+                st.rerun()
 
 
 # ==================== 模块4：回测功能 ====================
@@ -8137,7 +8105,12 @@ def render_live_signals():
         f"📅 最后更新: {last_update} ｜ 情绪 **{stage or '-'}** · 仓位 **{sent.get('position_band', '-')}** · "
         f"单票上限 **{sent.get('single_cap', '-')}** ｜ {'⛔ 退潮/昨涨停溢价转负：不开新仓' if risk_off else '✅ 可执行买点'}"
     )
-    st.caption("定位：实盘持仓执行清单（记录真实持仓 + 按统一短线卖出规则给动作）。推荐池高分只提示「待买点触发」，不直接给买入；模拟盘自动交易见「💼 实时模拟盘」。")
+    st.caption(
+        f"定位：实盘持仓执行清单（按统一短线卖出规则给动作）｜当前依据：硬止损 -{float(rules['stop_loss_pct'])*100:.1f}%、"
+        f"止盈 +{float(rules['take_profit_pct'])*100:.1f}%、高开≥{float(rules['sell_high_open_1_pct']):.0f}%分两笔卖、"
+        f"≥{float(rules['sell_high_open_2_pct']):.0f}%看均价线、次日不涨停即走；参数在「🎯 用户选股」或「💼 实时模拟盘」修改。"
+        "本页不直接给买入，模拟盘自动交易见「💼 实时模拟盘」。"
+    )
     
     # ===== 实操池管理 =====
     st.markdown("**📋 我的实操池**")
@@ -8320,7 +8293,6 @@ def render_live_signals():
 
     ⚠️ 投资有风险，信号仅为交易逻辑推演，不构成投资建议
     """)
-    render_short_term_rules_panel(rules=rules)
 print("第4部分加载完成")
 print("=" * 60)
 # ============================================================
@@ -9021,15 +8993,14 @@ def render_main_app():
         # 初始化各模块权重
         init_all_module_weights()
 
-    # 主页面 8 个独立平铺 Tab（顺序与用户确认一致）
-    tab_news, tab_brief, tab_pool, tab_screener, tab_analysis, tab_signals, tab_backtest, tab_sim = st.tabs([
+    # 主页面 7 个独立平铺 Tab（旧「🧪 回测功能」与主线/短线规则不一致，已收敛到「💼 实时模拟盘 → 📈 历史回溯模拟」）
+    tab_news, tab_brief, tab_pool, tab_screener, tab_analysis, tab_signals, tab_sim = st.tabs([
         "📰 十大重点财经新闻",
         "📊 市场简报",
         "⭐ 推荐股票池",
         "🎯 用户选股",
         "🔍 个股分析",
         "⚡ 实操信号",
-        "🧪 回测功能",
         "💼 实时模拟盘",
     ])
 
@@ -9050,9 +9021,6 @@ def render_main_app():
 
     with tab_signals:
         render_live_signals()
-
-    with tab_backtest:
-        render_backtest()
 
     with tab_sim:
         render_simulator()
