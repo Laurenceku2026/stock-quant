@@ -5736,7 +5736,7 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
             t_plus_1 = st.checkbox("T+1 限制（A股）", bool(d["t_plus_1"]), key=f"{prefix}_tplus1")
             sim_days = st.number_input("模拟交易日数", 10, 250, int(d["sim_days"]), key=f"{prefix}_days") if show_backtest_days else int(d["sim_days"])
 
-    return {
+    cfg = {
         "hot_days": hot_days, "topn": topn, "max_members": max_members,
         "year_ma": year_ma, "half_ma": half_ma, "breakout_pct": breakout_pct,
         "min_streak": min_streak, "j_threshold": j_threshold, "reduction_days": reduction_days,
@@ -5759,6 +5759,17 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
         "stamp_tax_rate": stamp_tax_rate, "t_plus_1": t_plus_1,
         "_rule_version": 2,
     }
+    st.session_state[f"{prefix}_cfg"] = cfg
+    return cfg
+
+
+def get_effective_rules():
+    """返回当前生效的短线买卖规则（三处面板共享，兜底 STRATEGY_DEFAULTS）"""
+    for key in ("scr_cfg", "live_cfg", "back_cfg"):
+        c = st.session_state.get(key)
+        if c:
+            return c
+    return dict(STRATEGY_DEFAULTS)
 
 
 def render_sim_params(prefix="sim", *, screen_expanded=False, risk_expanded=True, defaults=None, show_backtest_days=False):
@@ -7210,25 +7221,99 @@ def render_market_brief():
 
 # ==================== 模块2：推荐股票池 ====================
 
+def _norm_code(code):
+    """统一为 6 位数字代码：兼容 600868 与 600868.SH"""
+    s = str(code or "").strip().upper()
+    return s[:6] if len(s) >= 6 and s[:6].isdigit() else s
+
+
+def build_recommended_candidates(m, scr_results, manual, rules):
+    """纯函数：汇总 10大龙头 + 用户选股 + 手动自选，代码去重、主线优先"""
+    sent = m.get("sentiment") or {}
+    leaders = m.get("top10_leaders") or []
+    core_score = int(rules.get("leader_core_score", 9))
+    sl_txt = f"-{float(rules.get('stop_loss_pct', 0.05)) * 100:.0f}%"
+    candidates = {}
+    for x in leaders:
+        code = _norm_code(x.get("code"))
+        if not code:
+            continue
+        score = float(x.get("score") or 0)
+        candidates[code] = {
+            "stock_code": code, "stock_name": x.get("name") or code,
+            "score": score, "grade": x.get("grade") or ("核心" if score >= core_score else "备选"),
+            "action": "核心候选" if score >= core_score else "备选观察",
+            "position": sent.get("single_cap", "-"),
+            "reason": f"{x.get('sector') or '主线'} · {x.get('lbc', 0)}板 · 六维{score:.0f}/12 · 炸板{x.get('zbc', 0)}次",
+            "buy_cond": x.get("buy_cond") or "主线内次日高开≥3%、放量且不封死",
+            "stop_loss": x.get("stop_loss") or sl_txt,
+            "source": "10大龙头", "manual_id": None,
+        }
+    for x in scr_results or []:
+        code = _norm_code(x.get("code"))
+        if not code or code in candidates:
+            continue
+        candidates[code] = {
+            "stock_code": code, "stock_name": x.get("name") or code,
+            "score": None, "grade": "5条件",
+            "action": "主线内候选", "position": sent.get("single_cap", "-"),
+            "reason": f"{x.get('ma_desc', '')} · MACD红柱{x.get('macd_streak', '-')}日 · J={float(x.get('j') or 0):.1f}",
+            "buy_cond": "按短线买点触发后执行（高开/盘口/板块同步涨停）",
+            "stop_loss": sl_txt,
+            "source": "用户选股", "manual_id": None,
+        }
+    for s in manual or []:
+        code = _norm_code(s.get("stock_code"))
+        if not code:
+            continue
+        if code in candidates:
+            candidates[code]["manual_id"] = s.get("id")
+            continue
+        candidates[code] = {
+            "stock_code": code, "stock_name": s.get("stock_name") or code,
+            "score": None, "grade": "自选",
+            "action": "手动观察", "position": "-",
+            "reason": "手动自选（须自行确认是否属于当日主线）",
+            "buy_cond": "需满足短线买点条件，退潮期不开新仓",
+            "stop_loss": sl_txt,
+            "source": "手动自选", "manual_id": s.get("id"),
+        }
+    return sorted(
+        candidates.values(),
+        key=lambda x: (x["source"] != "10大龙头", -(x["score"] if x["score"] is not None else -1)),
+    )
+
+
 def render_recommended_pool():
-    """推荐股票池模块（独立权重配置）"""
-    # 标题与权重按钮同一行，按钮靠最右
-    col_title, col_weight = st.columns([9, 1], vertical_alignment="center")
+    """推荐股票池：主线龙头观察池（与 🎯 用户选股 / 🟢 实时监控同源）"""
+    m = get_live_mainline()
+    sent = m.get("sentiment") or {}
+    rules = get_effective_rules()
+    leaders = m.get("top10_leaders") or []
+    scr_results = st.session_state.get("scr_results") or []
+    manual = get_recommended_pool(st.session_state.user_id, st.session_state.get("access_token"))
+    manual = [s for s in manual if s.get("source") != "ai"]
+
+    col_title, col_refresh = st.columns([9, 1], vertical_alignment="center")
     with col_title:
         st.markdown(f"### {t()['module2_title']}")
-    with col_weight:
-        render_weight_config_popover("recommended", "推荐股票池")
-    
-    last_update = get_last_update_time("recommended_pool")
-    st.caption(f"📅 最后更新: {last_update} | 📌 最多{MAX_RECOMMENDED_STOCKS}只股票 | 点击[分析]可查看详细评分")
-    
-    # 操作栏
-    col1, col2, col3, col4 = st.columns([2, 1, 1, 2])
+    with col_refresh:
+        if guard_button(t()["refresh"], key="refresh_pool", use_container_width=True):
+            update_last_update_time("recommended_pool")
+            st.rerun()
+
+    st.caption(
+        f"🎯 主线内候选观察池｜{m.get('verdict') or '主线快照未就绪'} ｜ 情绪 **{sent.get('stage', '-')}** · "
+        f"仓位 **{sent.get('position_band', '-')}** · 单票上限 **{sent.get('single_cap', '-')}**"
+    )
+    st.caption("来源：当日 10 大龙头（六维评分）+ 🎯 用户选股结果（5条件 + 只做主线龙头）+ 手动自选；已移除与主线无关的静态预置推荐。买点/卖点执行见「⚡ 实操信号」与「💼 实时模拟盘」。")
+
+    col1, col2 = st.columns([3, 1], vertical_alignment="center")
     with col1:
         new_stock = st.text_input(
-            "添加股票", 
-            placeholder="如: 000001.SZ 或 0700.HK", 
-            key="add_stock_input", 
+            "添加手动自选",
+            placeholder="如: 000001.SZ",
+            key="add_stock_input",
             label_visibility="collapsed"
         )
     with col2:
@@ -7248,169 +7333,73 @@ def render_recommended_pool():
                         st.error(msg)
                 else:
                     st.error(formatted_code)
-    with col3:
-        refresh = guard_button(t()["refresh"], key="refresh_pool", use_container_width=True)
-    with col4:
-        current_count = len(get_recommended_pool(st.session_state.user_id, st.session_state.get("access_token")))
-        st.caption(f"📊 当前: {current_count}/{MAX_RECOMMENDED_STOCKS}")
+
+    scored_stocks = build_recommended_candidates(m, scr_results, manual, rules)
+    st.caption(f"📌 当前候选 {len(scored_stocks)} 只（10大龙头 {len(leaders)} · 用户选股 {len(scr_results)} · 手动自选 {len(manual)}）")
     
-    if refresh:
-        if not consume_free_trial(st.session_state.user_id, st.session_state.get("access_token")):
-            st.warning("免费次数已用完，请升级到专业版")
-            return
-        with st.spinner("正在刷新推荐池..."):
-            # 设置刷新标志
-            st.session_state.refresh_recommended_scores = True
-            top10 = auto_recommend_top10(st.session_state.user_id, st.session_state.get("access_token"))
-            # ... 其余代码
-            stocks = get_recommended_pool(st.session_state.user_id, st.session_state.get("access_token"))
-            ai_stocks = [s for s in stocks if s.get("source") == "ai"]
-            
-            for stock in ai_stocks:
-                supabase_request(
-                    "DELETE", 
-                    "recommended_pool",
-                    params=f"id=eq.{stock['id']}",
-                    access_token=st.session_state.get("access_token")
-                )
-            
-            top10 = auto_recommend_top10(st.session_state.user_id, st.session_state.get("access_token"))
-            
-            if not top10 and ai_stocks:
-                st.warning("自动推荐暂时不可用，已保留原有推荐")
-                for stock in ai_stocks:
-                    add_to_recommended_pool(
-                        st.session_state.user_id, 
-                        stock['stock_code'], 
-                        stock.get('stock_name', ''), 
-                        source="ai", 
-                        score=stock.get('current_score', 50),
-                        access_token=st.session_state.get("access_token")
-                    )
-            elif not top10:
-                st.info("暂无新的推荐股票，请稍后再试或手动添加")
-            else:
-                st.success(f"已更新推荐池，新增 {len(top10)} 只推荐股票")
-            
-        update_last_update_time("recommended_pool")
-        st.rerun()
-    
-    stocks = get_recommended_pool(st.session_state.user_id, st.session_state.get("access_token"))
-    
-    if not stocks:
-        st.info("暂无股票，请点击[添加]按钮添加股票，或点击[刷新]获取AI推荐")
+    if not scored_stocks:
+        st.info("主线快照与选股结果尚未就绪，可先在「🎯 用户选股」运行一次筛选，或手动添加自选股。")
         return
-    #---
-    # 获取推荐股票池模块的独立权重
-    module_weights = get_module_weights("recommended")
-    
-    # 检查是否需要重新计算评分（用户点击刷新时设置）
-    if st.session_state.get("refresh_recommended_scores", False):
-        with st.spinner("正在重新计算股票评分..."):
-            stock_list = [{"code": s["stock_code"], "name": s.get("stock_name", "")} for s in stocks]
-            scored_stocks = score_batch_stocks(stock_list, module_weights=module_weights)
-            # 更新数据库中的评分
-            for idx, stock in enumerate(scored_stocks):
-                supabase_request(
-                    "PATCH",
-                    "recommended_pool",
-                    data={"current_score": stock["total_score"]},
-                    params=f"user_id=eq.{st.session_state.user_id}&stock_code=eq.{stock['stock_code']}",
-                    access_token=st.session_state.get("access_token")
-                )
-            st.session_state.refresh_recommended_scores = False
-            st.rerun()
-    else:
-        # 直接使用数据库中的评分，不重新计算
-        scored_stocks = []
-        for s in stocks:
-            score = s.get("current_score", 50)
-            # 根据分数确定等级
-            level = "D"
-            action = "观望"
-            position = "0%"
-            for lvl, config in SIGNAL_LEVELS.items():
-                if score >= config["min_score"]:
-                    level = lvl
-                    action = config["action"]
-                    position = config["position"]
-                    break
-            
-            scored_stocks.append({
-                "stock_code": s["stock_code"],
-                "stock_name": s.get("stock_name", ""),
-                "total_score": score,
-                "level": level,
-                "action": action,
-                "position": position,
-                "reasons": generate_score_reasons(score)
-            })
-        # 按分数排序
-        scored_stocks.sort(key=lambda x: x["total_score"], reverse=True)
-    
+
     for idx, stock in enumerate(scored_stocks):
         with st.container(border=True):
-            col1, col2, col3, col4, col5, col6 = st.columns([1.5, 1, 1, 2, 1.5, 1])
-            
-            with col1:
+            c1, c2, c3, c4, c5, c6 = st.columns([1.5, 1, 1.1, 2.4, 1.1, 0.8])
+            with c1:
                 st.markdown(f"**{stock['stock_code']}**")
-                # 调试：打印 stock 字典的内容
-                st.caption(stock['stock_name'])
-            
-            with col2:
-                score = stock['total_score']
-                level = stock['level']
-                color = SIGNAL_LEVELS.get(level, {}).get("color", "#888888")
-                st.markdown(f"<h3 style='color:{color}; margin:0;'>{score:.0f}</h3>", unsafe_allow_html=True)
-                st.caption(f"{level}级")
-            
-            with col3:
+                st.caption(stock["stock_name"])
+            with c2:
+                if stock["score"] is not None:
+                    color = "#ff4b4b" if stock["grade"] == "核心" else "#ffaa00"
+                    st.markdown(f"<h3 style='color:{color}; margin:0;'>{stock['score']:.0f}</h3>", unsafe_allow_html=True)
+                    st.caption(f"六维/12 · {stock['grade']}")
+                else:
+                    st.markdown("**—**")
+                    st.caption(stock["grade"])
+            with c3:
                 st.markdown(f"**{stock['action']}**")
-                st.caption(f"仓位: {stock['position']}")
-            
-            with col4:
-                reasons = stock.get('reasons', '')
-                st.caption(reasons[:50] + "..." if len(reasons) > 50 else reasons)
-            
-            with col5:
-                if guard_button("📊 分析", key=f"analyze_{stock['stock_code']}_{idx}"):
-                    st.session_state.analyze_code = stock['stock_code']
-                    st.session_state.analyze_name = stock['stock_name']
+                st.caption(f"单票上限: {stock['position']}")
+            with c4:
+                st.caption(stock["reason"])
+                st.caption(f"买点：{stock['buy_cond']}｜止损：{stock['stop_loss']}")
+            with c5:
+                if guard_button("📊 分析", key=f"analyze_{stock['stock_code']}_{idx}", use_container_width=True):
+                    st.session_state.analyze_code = stock["stock_code"]
+                    st.session_state.analyze_name = stock["stock_name"]
                     st.rerun()
-            
-            with col6:
-                if guard_button("🗑️", key=f"del_{stock['stock_code']}_{idx}"):
+            with c6:
+                if stock["manual_id"] is not None and guard_button("🗑️", key=f"del_{stock['stock_code']}_{idx}", use_container_width=True):
                     supabase_request(
-                        "DELETE", 
+                        "DELETE",
                         "recommended_pool",
-                        params=f"user_id=eq.{st.session_state.user_id}&stock_code=eq.{stock['stock_code']}",
+                        params=f"id=eq.{stock['manual_id']}",
                         access_token=st.session_state.get("access_token")
                     )
                     st.rerun()
-    
-    col1, col2, col3 = st.columns([1, 1, 4])
-    with col1:
-        if guard_button("🗑️ 清空所有", key="clear_pool", use_container_width=True):
-            for s in stocks:
-                supabase_request(
-                    "DELETE", 
-                    "recommended_pool",
-                    params=f"id=eq.{s['id']}",
-                    access_token=st.session_state.get("access_token")
-                )
-            st.rerun()
-    with col2:
-        if guard_button("📋 移到回测池", key="move_to_backtest", use_container_width=True):
-            for s in stocks:
-                add_to_backtest_pool(st.session_state.user_id, s["stock_code"], s.get("stock_name", ""), st.session_state.get("access_token"))
-                supabase_request(
-                    "DELETE", 
-                    "recommended_pool",
-                    params=f"id=eq.{s['id']}",
-                    access_token=st.session_state.get("access_token")
-                )
-            st.success(f"已将{len(stocks)}只股票移到回测池")
-            st.rerun()
+
+    if manual:
+        col1, col2 = st.columns([1, 3])
+        with col1:
+            if guard_button("🗑️ 清空自选", key="clear_pool", use_container_width=True):
+                for s in manual:
+                    supabase_request(
+                        "DELETE", "recommended_pool",
+                        params=f"id=eq.{s['id']}",
+                        access_token=st.session_state.get("access_token")
+                    )
+                st.rerun()
+        with col2:
+            if guard_button("📋 自选移到回测池", key="move_to_backtest", use_container_width=True):
+                for s in manual:
+                    add_to_backtest_pool(st.session_state.user_id, s["stock_code"], s.get("stock_name", ""), st.session_state.get("access_token"))
+                    supabase_request(
+                        "DELETE", "recommended_pool",
+                        params=f"id=eq.{s['id']}",
+                        access_token=st.session_state.get("access_token")
+                    )
+                st.success(f"已将{len(manual)}只自选股移到回测池")
+                st.rerun()
+
+    render_short_term_rules_panel(rules=rules)
 
 
 # ==================== 模块3：个股分析 ====================
@@ -8033,31 +8022,70 @@ def place_gm_order(stock_code: str, volume: int, price: float, side: str = "buy"
 
 # ==================== 模块5：实操信号 + 掘金下单 + 实操池管理 ====================
 
+def build_live_execution_signals(live_stocks, m, rules):
+    """纯函数：按短线卖出规则为实盘持仓生成执行信号"""
+    stop_loss_pct = float(rules.get("stop_loss_pct", 0.05)) * 100
+    take_profit_pct = float(rules.get("take_profit_pct", 0.20)) * 100
+    ho1 = float(rules.get("sell_high_open_1_pct", 5.0))
+    ho2 = float(rules.get("sell_high_open_2_pct", 2.0))
+    leader_map = {_norm_code(x.get("code")): x for x in (m.get("top10_leaders") or [])}
+    signals = []
+    for stock in live_stocks or []:
+        code = stock["stock_code"]
+        cur = float(stock.get("current_price") or 0)
+        cost = float(stock.get("avg_cost") or 0)
+        pnl_pct = (cur - cost) / cost * 100 if cost > 0 and cur > 0 else 0.0
+        leader = leader_map.get(_norm_code(code))
+        if cost > 0 and cur > 0:
+            if pnl_pct <= -stop_loss_pct:
+                action, color, detail = "🔴 硬止损", "#ff4b4b", f"跌破 -{stop_loss_pct:.1f}% 止损线，触线即走（单笔亏损≤总资金{rules.get('single_risk_pct', 3):.1f}%）"
+            elif pnl_pct >= take_profit_pct:
+                action, color, detail = "🟢 止盈", "#22b573", f"达到 +{take_profit_pct:.1f}% 止盈线，分批兑现"
+            elif pnl_pct >= ho1:
+                action, color, detail = "🟢 高开分笔卖", "#22b573", f"高开≥{ho1:.1f}%：9:30–9:35 分两笔卖出"
+            elif pnl_pct >= ho2:
+                action, color, detail = "🟡 均价线止盈", "#ffaa00", f"高开 {ho2:.1f}%–{ho1:.1f}%：站不稳分时均价线即走"
+            elif pnl_pct > 0:
+                action, color, detail = "⚪ 次日不涨停即走", "#ffaa00", "封板可留，未封板冲高/尾盘走；高位换手>15%且涨幅<3%或 J 从高位回落减仓"
+            else:
+                action, color, detail = "⚪ 持有观察", "#888888", f"未触发卖点；跌破 -{stop_loss_pct:.1f}% 止损，最长持有 {rules.get('max_hold_days', 20)} 个交易日"
+        else:
+            action, color, detail = "⚪ 待补成本/现价", "#888888", "录入成本价并刷新现价后生成执行信号"
+        signals.append({
+            "stock_code": code, "stock_name": stock.get("stock_name", ""),
+            "action": action, "color": color, "detail": detail,
+            "pnl_pct": pnl_pct, "shares": int(stock.get("shares") or 0),
+            "cur": cur, "leader": leader,
+        })
+    return signals
+
+
 def render_live_signals():
-    """实操信号模块 + 掘金一键下单 + 实操池管理 + 独立权重配置"""
-    # 标题与刷新/权重按钮同一行，按钮靠最右
-    col_title, col_refresh, col_weight = st.columns([8, 1, 1], vertical_alignment="center")
+    """实操信号：实盘持仓执行清单（与 🎯 用户选股 / 💼 实时模拟盘 共用同一套短线买卖规则）"""
+    rules = get_effective_rules()
+    m = get_live_mainline()
+    sent = m.get("sentiment") or {}
+    stage = str(sent.get("stage") or "")
+    prev_premium = sent.get("prev_premium")
+    risk_off = bool(rules.get("risk_off", True)) and (
+        ("退潮" in stage) or (prev_premium is not None and float(prev_premium) < 0)
+    )
+
+    col_title, col_refresh = st.columns([9, 1], vertical_alignment="center")
     with col_title:
         st.markdown(f"### {t()['module5_title']}")
-    with col_weight:
-        render_weight_config_popover("live_signals", "实操信号")
     with col_refresh:
         if guard_button(t()["refresh"], key="refresh_signals", use_container_width=True):
-            if not consume_free_trial(st.session_state.user_id, st.session_state.get("access_token")):
-                st.warning("免费次数已用完，请升级到专业版")
-            else:
-                # 刷新实操池价格
-                refresh_live_pool_prices(st.session_state.user_id, st.session_state.get("access_token"))
-                # 设置评分刷新标志，触发推荐池重新计算
-                st.session_state.refresh_recommended_scores = True
-                update_last_update_time("live_signals")
-                st.rerun()
-    
+            refresh_live_pool_prices(st.session_state.user_id, st.session_state.get("access_token"))
+            update_last_update_time("live_signals")
+            st.rerun()
+
     last_update = get_last_update_time("live_signals")
-    st.caption(f"📅 最后更新: {last_update} | 💡 AI生成交易信号，掘金一键下单")
-    
-    # 获取各模块权重（实操信号独立权重）- 不再需要实时评分，注释掉
-    # live_weights = get_module_weights("live_signals")
+    st.caption(
+        f"📅 最后更新: {last_update} ｜ 情绪 **{stage or '-'}** · 仓位 **{sent.get('position_band', '-')}** · "
+        f"单票上限 **{sent.get('single_cap', '-')}** ｜ {'⛔ 退潮/昨涨停溢价转负：不开新仓' if risk_off else '✅ 可执行买点'}"
+    )
+    st.caption("定位：实盘持仓执行清单（记录真实持仓 + 按统一短线卖出规则给动作）。推荐池高分只提示「待买点触发」，不直接给买入；模拟盘自动交易见「💼 实时模拟盘」。")
     
     # ===== 实操池管理 =====
     st.markdown("**📋 我的实操池**")
@@ -8165,142 +8193,82 @@ def render_live_signals():
     
     st.markdown("---")
     
-    # ===== 交易信号生成 =====
-    st.markdown("**💡 今日交易信号**")
-    
-    # 获取推荐池股票（高分股票自动加入信号）
-    recommended_stocks = get_recommended_pool(st.session_state.user_id, st.session_state.get("access_token"))
-    
-    signals = []
-    
-    # 从推荐池获取高分股票（直接使用数据库中的评分）
-    if recommended_stocks:
-        for stock in recommended_stocks[:10]:
-            # 直接使用数据库中存储的评分
-            score = stock.get('current_score', 50)
-            
-            if score >= 70:
-                signals.append({
-                    "stock_code": stock['stock_code'],
-                    "stock_name": stock.get('stock_name', ''),
-                    "score": score,
-                    "action": "买入",
-                    "suggested_position": "5-15%",
-                    "confidence": f"{score:.0f}%",
-                    "source": "推荐池"
-                })
-    
-    # 从实操池获取信号（直接使用数据库中的评分）
-    for stock in live_stocks:
-        current_price = stock.get("current_price", 0)
-        avg_cost = stock.get("avg_cost", 0)
-        
-        if avg_cost > 0 and current_price > 0:
-            profit_pct = (current_price - avg_cost) / avg_cost * 100
-            if profit_pct > 10:
-                action = "卖出(获利)"
-                action_color = "🟢"
-            elif profit_pct < -8:
-                action = "止损⚠️"
-                action_color = "🔴"
-            else:
-                action = "持有"
-                action_color = "⚪"
-        else:
-            action = "持有"
-            action_color = "⚪"
-        
-        # 直接使用数据库中存储的评分，不实时计算
-        score = stock.get('current_score', 50)
-        
-        signals.append({
-            "stock_code": stock['stock_code'],
-            "stock_name": stock.get('stock_name', ''),
-            "score": score,
-            "action": action,
-            "suggested_position": f"{stock.get('shares', 0)}股",
-            "confidence": f"{score:.0f}%",
-            "source": "实操池",
-            "action_color": action_color
-        })
-    
+    # ===== 实盘持仓执行信号（与用户选股 / 实时模拟盘同一套短线卖出规则） =====
+    st.markdown("**💡 持仓执行信号（按短线买卖规则）**")
+    signals = build_live_execution_signals(live_stocks, m, rules)
+
     if not signals:
-        st.info("暂无交易信号，请先在推荐池添加高评分股票，或添加实操池股票")
-        return
-    
-    # 显示信号列表
-    for idx, signal in enumerate(signals):
+        st.info("实操池暂无真实持仓。可在上方添加已持有股票记录成本，或到「💼 实时模拟盘」查看 ECS 自动买卖。")
+    for idx, sig in enumerate(signals):
         with st.container(border=True):
-            col1, col2, col3, col4, col5, col6 = st.columns([1.5, 1, 1.5, 1.5, 1.5, 1])
-            
-            with col1:
-                st.markdown(f"**{signal['stock_code']}**")
-                st.caption(signal['stock_name'])
-            
-            with col2:
-                score = signal.get('score', 0)
-                level = "S" if score >= 85 else "A" if score >= 70 else "B" if score >= 55 else "C" if score >= 40 else "D"
-                color = SIGNAL_LEVELS.get(level, {}).get("color", "#888888")
-                st.markdown(f"<h4 style='color:{color}; margin:0;'>{score:.0f}</h4>", unsafe_allow_html=True)
-                st.caption(f"{level}级")
-            
-            with col3:
-                action_text = signal['action']
-                action_color = signal.get('action_color', "🟡")
-                st.markdown(f"**{action_color} {action_text}**")
-            
-            with col4:
-                st.caption(f"建议: {signal['suggested_position']}")
-            
-            with col5:
-                if signal.get('confidence'):
-                    st.caption(f"置信度: {signal['confidence']}")
-            
-            with col6:
-                if signal['action'] in ["买入", "卖出(获利)"] and GM_AVAILABLE:
-                    # 优先用实时盘中价，失败才回退日线收盘价，绝不用兜底假价格
-                    price = get_realtime_price(signal['stock_code'])
+            c1, c2, c3, c4, c5 = st.columns([1.5, 1.2, 1.6, 2.8, 1.2])
+            with c1:
+                st.markdown(f"**{sig['stock_code']}**")
+                st.caption(sig["stock_name"])
+            with c2:
+                lead = sig["leader"]
+                st.markdown(f"**{lead['grade']} {lead['score']:.0f}分**" if lead else "**非当日龙头**")
+                st.caption(f"浮盈 {sig['pnl_pct']:+.1f}% · {sig['shares']}股")
+            with c3:
+                st.markdown(f"<span style='color:{sig['color']};font-weight:700;'>{sig['action']}</span>", unsafe_allow_html=True)
+            with c4:
+                st.caption(sig["detail"])
+            with c5:
+                if sig["action"] != "⚪ 待补成本/现价" and "持有观察" not in sig["action"] and GM_AVAILABLE:
+                    price = get_realtime_price(sig["stock_code"])
                     price_source = "实时价"
                     if price is None:
-                        df = get_stock_daily(signal['stock_code'], days=1)
-                        price = float(df['close'].iloc[-1]) if not df.empty else None
+                        df = get_stock_daily(sig["stock_code"], days=1)
+                        price = float(df["close"].iloc[-1]) if df is not None and not df.empty else None
                         price_source = "日线收盘价(非实时)"
-                    volume = 100
-                    side = "buy" if "买入" in signal['action'] else "sell"
-
                     st.caption(f"{price_source}: ¥{price:.2f}" if price else "价格不可用")
-                    confirm_key = f"confirm_order_{signal['stock_code']}_{idx}"
-                    confirmed = st.checkbox("确认下单", key=confirm_key, help="勾选后才会真正向券商下单")
-                    if guard_button(f"🤖 下单", key=f"order_{signal['stock_code']}_{idx}", use_container_width=True, disabled=not confirmed):
+                    confirm_key = f"confirm_order_{sig['stock_code']}_{idx}"
+                    confirmed = st.checkbox("确认下单", key=confirm_key, help="勾选后才会真正向券商卖出")
+                    if guard_button("🤖 卖出", key=f"order_{sig['stock_code']}_{idx}", use_container_width=True, disabled=not confirmed):
                         if price is None:
                             st.error("无法获取有效价格，已拒绝下单")
                         else:
-                            success, msg = place_gm_order(signal['stock_code'], volume, price, side)
-                            if success:
-                                st.success(msg)
-                            else:
-                                st.error(msg)
+                            ok, msg = place_gm_order(sig["stock_code"], 100, price, "sell")
+                            st.success(msg) if ok else st.error(msg)
                         st.session_state[confirm_key] = False
-                elif signal['action'] in ["买入", "卖出(获利)"]:
+                elif GM_AVAILABLE:
+                    st.caption("持有/观察，无下单动作")
+                else:
                     st.caption("⚙️ 掘金未配置")
-    
-    # 显示使用说明
-    profile = get_user_profile(st.session_state.user_id, st.session_state.get("access_token"))
-    if profile.get("subscription_tier") == "free":
-        remaining = get_remaining_trials(st.session_state.user_id, st.session_state.get("access_token"))
-        st.info(f"📋 免费用户每次刷新消耗1次，剩余{remaining}次。升级专业版后无限使用。")
-    
+
+    # ===== 主线龙头待买点触发（不直接给买入，须满足盘口/情绪条件） =====
+    st.markdown("---")
+    st.markdown("**🎯 待买点触发（当日 10 大龙头）**")
+    if risk_off:
+        st.warning("⛔ 当前退潮或昨涨停溢价转负：按规则不开新仓，仅做观察。")
+    leaders = (m.get("top10_leaders") or [])[:5]
+    if leaders:
+        for idx, lead in enumerate(leaders):
+            with st.container(border=True):
+                c1, c2, c3, c4 = st.columns([1.5, 1.1, 1.1, 3.0])
+                with c1:
+                    st.markdown(f"**{lead['name']}（{lead['code']}）**")
+                    st.caption(f"{lead.get('sector', '-')} · {lead.get('lbc', 0)}板")
+                with c2:
+                    st.markdown(f"**{lead.get('grade', '-')} {lead.get('score', 0):.0f}/12**")
+                with c3:
+                    st.markdown("**⛔ 禁开新仓**" if risk_off else "**🟡 待买点**")
+                with c4:
+                    st.caption(f"买点：{lead.get('buy_cond', '-')}｜止损：{lead.get('stop_loss', '-')}")
+    else:
+        st.info("主线快照未就绪；ECS 每 5 分钟刷新一次。")
+
     st.markdown("---")
     st.markdown("### 📖 操作指引")
     st.markdown("""
-    1. 在【我的实操池】添加已持有的股票，记录持仓成本
-    2. 查看上方交易信号（来自推荐池高分股票 + 实操池持仓）
-    3. 点击[🤖 下单]按钮通过掘金自动下单
-    4. 或在券商App手动下单
-    5. 可在实操池中编辑/删除持仓记录
-    
-    ⚠️ 投资有风险，请谨慎决策
+    1. 在【我的实操池】添加已持有的股票与成本，用于真实持仓纪律管理
+    2. 「持仓执行信号」按短线卖出规则给出动作（止损/止盈/高开分笔/均价线/次日不涨停/J高位回落）
+    3. 当日 10 大龙头仅作「待买点触发」观察，须满足情绪档位、盘口与板块同步涨停，退潮期不开新仓
+    4. 模拟盘自动买卖与净值记录见「💼 实时模拟盘」；勾选「确认下单」后才可通过掘金真实卖出
+
+    ⚠️ 投资有风险，信号仅为交易逻辑推演，不构成投资建议
     """)
+    render_short_term_rules_panel(rules=rules)
 print("第4部分加载完成")
 print("=" * 60)
 # ============================================================
