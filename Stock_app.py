@@ -5707,7 +5707,7 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
             sell_stall_pct = st.number_input("卖出：且涨幅<(%)", 0.0, 15.0, float(d["sell_stall_pct"]), 0.5, key=f"{prefix}_sell_stall")
         c5, c6, c7, c8 = st.columns(4)
         with c5:
-            sell_j_high = st.number_input("卖出：J 从>(%)回落", 80.0, 150.0, float(d["sell_j_high"]), 1.0, key=f"{prefix}_sell_j")
+            sell_j_high = st.number_input("卖出：J 从 > 回落", 80.0, 150.0, float(d["sell_j_high"]), 1.0, key=f"{prefix}_sell_j")
         with c6:
             max_hold_days = st.number_input("最长持有交易日", 1, 120, int(d["max_hold_days"]), key=f"{prefix}_hold_days")
         with c7:
@@ -5773,7 +5773,7 @@ def render_user_screener():
     st.markdown("#### 🎯 用户选股（5条件自定义筛选）")
     st.caption("预设与「实时监控 / 历史回溯模拟」完全一致，均可自由输入；已融合富途实时热点 TOP15 与实时龙头股（双源）")
 
-    cfg = render_strategy_settings("scr", screen_expanded=True, rules_expanded=False, risk_expanded=False)
+    cfg = render_strategy_settings("scr", screen_expanded=True, rules_expanded=True, risk_expanded=False)
 
     col_run, col_note = st.columns([1, 4], vertical_alignment="center")
     with col_run:
