@@ -49,7 +49,7 @@ DEFAULT_SCREEN_PARAMS = {
     "check_reduction": True,
     "check_unlock": True, "unlock_days": 30,
     "max_3day_gain": 7.0, "max_day_gain": 3.0,
-    "strict_mode": False, "min_score": 5, "macd_strict": False,
+    "strict_mode": True, "min_score": 5, "macd_strict": False,
 }
 
 
@@ -69,7 +69,7 @@ def pick_signals(hist, pool, reduction_codes, trade_date, screen_params=None, ma
     year_ma = int(sp["year_ma"])
     unlock_set = set()
     if sp.get("check_unlock", True):
-        unlock_set = core.get_unlock_codes(trade_date, int(sp.get("unlock_days", 180)))
+        unlock_set = core.get_unlock_codes(trade_date, int(sp.get("unlock_days", 30)))
         if unlock_set is None:
             return []
     out = []

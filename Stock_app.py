@@ -6323,7 +6323,7 @@ def run_user_screener(
     use_futu_live=True,
     mainline_only=True,
     macd_strict=False,
-    strict_mode=False,
+    strict_mode=True,
     min_score=5,
     progress=None,
 ):
@@ -6525,7 +6525,7 @@ STRATEGY_DEFAULTS = {
     "hot_days": 3, "topn": 15, "max_members": 30,
     "year_ma": 250, "half_ma": 120, "breakout_pct": 3.0,
     "min_streak": 3, "j_threshold": 80, "reduction_days": 30,
-    "macd_strict": False, "strict_mode": False, "min_score": 5,
+    "macd_strict": False, "strict_mode": True, "min_score": 5,
     "unlock_days": 30, "check_unlock": True,
     "max_3day_gain": 7.0, "max_day_gain": 3.0,
     "include_hot_sectors": True, "include_leaders": True, "include_ma": True,
@@ -6544,7 +6544,7 @@ STRATEGY_DEFAULTS = {
     "buy_on": "next_open", "slippage_pct": 0.001,
     "commission_rate": 0.00025, "min_commission": 5.0,
     "stamp_tax_rate": 0.0005, "t_plus_1": True,
-    "_rule_version": 2,
+    "_rule_version": 3,
 }
 
 
@@ -6726,6 +6726,8 @@ def market_strategy_defaults(market="A股"):
     prof = mp.get_profile(market)
     d = dict(STRATEGY_DEFAULTS)
     d["market"] = market
+    if market != "A股":
+        d["strict_mode"] = False  # 港美股沿用既有默认口径，严格6条AND仅作为A股默认
     d["t_plus_1"] = prof["t_plus_1"]
     d["stamp_tax_rate"] = prof["stamp_tax_rate"]
     d["commission_rate"] = prof["commission_rate"]
@@ -6750,12 +6752,12 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
     k = lambda name: f"{prefix}_{mk}_{name}"
     is_a = mk == "A股"
 
-    with st.expander(f"⚙️ 选股规则（主线硬门槛 + 质量打分 · {mk}，预设可改）", expanded=screen_expanded):
-        st.caption("✅ 推荐口径：**硬门槛**（主线题材 + 站上/面临突破年线 + 排雷）必须过；"
-                   "**质量分 8 分**（MACD动能 / KDJ位置 / 不追高 / 量能承接）→ 评级 S=8 / A=7 / B=6 / C=5；"
-                   "统一潜力分（质量分60% + 六维身位25% + 主线归属15%）从高到低排序，与推荐池/模拟盘/回测/个股分析/实操信号完全同源。")
-        strict_mode = st.checkbox("严格模式：朋友 6 条全部一票否决（指标互斥，极易空仓，仅作对照）",
-                                  bool(d.get("strict_mode", False)), key=k("strict_mode"))
+    with st.expander(f"⚙️ 选股规则（严格 6 条 AND · {mk}，预设可改）", expanded=screen_expanded):
+        st.caption("✅ 默认口径（已回测验证优于放松档）：**严格 6 条 AND 一票否决** —— 年线位置、主线题材、"
+                   "MACD 红柱连续且近3日递增、KDJ J<阈值、不追高、无减持/未来30天解禁。"
+                   "取消勾选「严格模式」可切到实验档：主线硬门槛 + 质量分（回测弱于严格档，仅供对照）。")
+        strict_mode = st.checkbox("严格模式（默认推荐）：朋友 6 条全部一票否决",
+                                  bool(d.get("strict_mode", True)), key=k("strict_mode"))
         min_score = st.slider("最低质量分（推荐 5；≥7 核心候选）", 4, 8, int(d.get("min_score", 5)),
                               key=k("min_score")) if not strict_mode else int(d.get("min_score", 5))
         c1, c2, c3 = st.columns(3)
@@ -6792,8 +6794,9 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
             unlock_days = st.number_input("未来解禁排除天数", 7, 365, int(d["unlock_days"]), key=k("unlock_days")) if is_a else int(d["unlock_days"])
         mainline_only = st.checkbox("只做主线龙头（主线+热点板块+10大龙头成分内筛选）", bool(d["mainline_only"]), key=k("mainline_only"))
         st.caption(f"📌 {prof['screener_desc']}")
-        st.caption("为什么改：MACD 红柱连续递增与 J<80 在实盘高度互斥（越强 J 越高），6 条一票否决会常态化 0 结果。"
-                   "现已把 MACD / KDJ / 前3日与当日涨幅 / 量能改为 8 分质量分，只保留主线、年线、排雷为硬门槛。")
+        st.caption("为何切回严格档：同一批数据回测，严格 6 条 AND 胜率约 60–65%、每笔期望为正；"
+                   "放宽为质量分≥5 后信号暴增（18→463 个）、胜率降至 43% 左右、扣成本后为负。"
+                   "严格档易空仓属正常，宁缺毋滥。")
         if is_a:
             st.caption("减持/解禁口径：仅排除已公告且尚未结束的减持与未来已公告解禁日（默认 30 天）；"
                        "未来是否临时减持无法事前预知，故不作事后条件。解禁数据缺失时会停止筛选并提示。")
@@ -6990,8 +6993,8 @@ def render_user_screener():
         st.caption("🔎 逐条件淘汰：" + " ｜ ".join(f"{k} {v}" for k, v in funnel.items()))
     if not results:
         if is_strict:
-            st.info("严格模式下 6 条全部一票否决，容易因 MACD 递增与 J<80 互斥而空仓；"
-                    "建议取消勾选「严格模式」，改用推荐的主线硬门槛 + 质量分排序。")
+            st.info("严格模式下 6 条全部一票否决，当前无股票同时达标属正常（常态空仓、宁缺毋滥）。"
+                    "可对照上方「逐条件淘汰」定位主要卡点，适当放宽对应参数；不建议为凑信号切到放松档。")
         else:
             st.info("当前参数下无达标股票。请对照上方「逐条件淘汰」找出主要卡点，再放宽对应参数重试。")
         return
@@ -7138,7 +7141,7 @@ def run_simulator(screen_kwargs, sim_kwargs, progress=None):
     )
     if screen_kwargs.get("check_unlock", True):
         _report(70, "正在查询未来解禁数据…")
-        unlock_check = core.get_unlock_codes(sim_dates[0], int(screen_kwargs.get("unlock_days", 180)))
+        unlock_check = core.get_unlock_codes(sim_dates[0], int(screen_kwargs.get("unlock_days", 30)))
         if unlock_check is None:
             return {"error": f"未来解禁数据查询失败，回溯已停止（数据未知不视为通过）：{core.LAST_UNLOCK_ERROR}"}
     _report(76, "数据就绪，正在逐日回测模拟（T-1 出信号 · 次日开盘买入）…")
@@ -7163,7 +7166,7 @@ def run_simulator(screen_kwargs, sim_kwargs, progress=None):
             "unlock_days": int(screen_kwargs.get("unlock_days", 30)),
             "max_3day_gain": float(screen_kwargs.get("max_3day_gain", 7.0)),
             "max_day_gain": float(screen_kwargs.get("max_day_gain", 3.0)),
-            "strict_mode": bool(screen_kwargs.get("strict_mode", False)),
+            "strict_mode": bool(screen_kwargs.get("strict_mode", True)),
             "min_score": int(screen_kwargs.get("min_score", 5)),
             "macd_strict": bool(screen_kwargs.get("macd_strict", False)),
         },
@@ -7189,15 +7192,19 @@ def _sim_params_defaults(user_id, market="A股"):
         if rows:
             p = dict(rows[0].get("params") or {})
             p["start_cash"] = rows[0].get("start_cash", 50000)
-            if p.get("_rule_version") != 2:
+            if p.get("_rule_version", 0) < 3:
                 for k in ("mainline_only", "short_rules", "leader_core_score",
                           "buy_min_open_pct", "buy_max_broken", "buy_min_seal_ratio",
                           "buy_min_sector_zt", "sell_high_open_1_pct", "sell_high_open_2_pct",
                           "sell_turnover_pct", "sell_stall_pct", "sell_j_high",
-                          "risk_off", "no_chase_zt", "single_risk_pct"):
+                          "risk_off", "no_chase_zt", "single_risk_pct",
+                          "strict_mode", "unlock_days", "check_unlock"):
                     p.setdefault(k, STRATEGY_DEFAULTS[k])
                 p.setdefault("stop_loss_pct", STRATEGY_DEFAULTS["stop_loss_pct"])
-                p["_rule_version"] = 2
+                # v3 起 A股默认改为「严格 6 条 AND + 解禁 30 天」，存量模拟账户同步迁移
+                p["strict_mode"] = True
+                p["unlock_days"] = 30
+                p["_rule_version"] = 3
             return p
     except Exception:
         pass

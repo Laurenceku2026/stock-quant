@@ -851,14 +851,14 @@ def screen(
     max_3day_gain=7.0,
     max_day_gain=3.0,
     macd_strict=False,
-    strict_mode=False,
+    strict_mode=True,
     min_score=5,
     return_stats=False,
 ):
     """
     主线龙头筛选：
-      strict_mode=False（默认，推荐）：3 条硬门槛（主线题材/年线位置/减持解禁排雷）+ 4 项质量打分分级；
-      strict_mode=True：朋友 6 条全部一票否决（严格口径，容易空仓）。
+      strict_mode=True（默认，推荐）：朋友 6 条全部一票否决（严格口径，回测期望为正、容易空仓）；
+      strict_mode=False（实验档）：3 条硬门槛（主线题材/年线位置/减持解禁排雷）+ 4 项质量打分分级。
     """
     results = []
     if strict_mode:
@@ -948,7 +948,7 @@ def screen_compact(hist_compact, pool, reduction_codes, *,
                    min_streak=MIN_MACD_STREAK, j_threshold=KDJ_J_THRESHOLD,
                    check_reduction=True, check_unlock=True, unlock_days=30,
                    unlock_codes=None, max_3day_gain=7.0, max_day_gain=3.0,
-                   strict_mode=False, min_score=5):
+                   strict_mode=True, min_score=5):
     """
     紧凑历史缓存版主线龙头筛选（与 screen 同口径，供 ECS 引擎每日预筛与盘中复用）。
     hist_compact: {"dates": [...], "bars": {code: array/list, 每根5个float: o,h,l,c,v}}

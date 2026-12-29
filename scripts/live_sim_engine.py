@@ -693,7 +693,7 @@ def _sig_key(p):
         float(p.get("breakout_pct", 3.0)), int(p.get("min_streak", 3)),
         float(p.get("j_threshold", 80)), bool(p.get("check_reduction", True)),
         bool(p.get("check_unlock", True)), int(p.get("unlock_days", 30)),
-        bool(p.get("strict_mode", False)), int(p.get("min_score", 5)),
+        bool(p.get("strict_mode", True)), int(p.get("min_score", 5)),
         float(p.get("max_3day_gain", 7.0)), float(p.get("max_day_gain", 3.0)),
         bool(p.get("include_hot_sectors", True)), bool(p.get("include_leaders", True)),
         bool(p.get("include_ma", True)), int(p.get("resonance_min", 0)),
@@ -797,7 +797,7 @@ def _screen_global_live(market, pool, quotes, params):
         if not sc:
             continue
         # 盘中无量能项，满分 6 分，阈值按 6/8 同比折算
-        if bool(params.get("strict_mode", False)):
+        if bool(params.get("strict_mode", True)):
             if not (sc["macd_ok"] and sc["j_ok"] and sc["gain_ok"]):
                 continue
         elif sc["score"] < min(6, int(params.get("min_score", 5)) * 6.0 / 8.0):
@@ -819,7 +819,7 @@ def _screen_global_live(market, pool, quotes, params):
             "is_leader": bool(info.get("is_leader")),
             "hot_sectors": bool(info.get("hot_sectors") or info.get("source") == "futu_live"),
         })
-    core.apply_rating(out, strict_mode=bool(params.get("strict_mode", False)))
+    core.apply_rating(out, strict_mode=bool(params.get("strict_mode", True)))
     return out
 
 
@@ -919,7 +919,7 @@ def screen_live_compact(daily, pool, reduction, quotes, params, today):
         if unlock_set is None:
             log(f"⚠️ {today} 未来解禁数据未知，实时筛选停止（不将未知视为通过）")
             return []
-    strict_mode = bool(params.get("strict_mode", False))
+    strict_mode = bool(params.get("strict_mode", True))
     min_score = int(params.get("min_score", 5))
     out = []
     for code, info in pool.items():
