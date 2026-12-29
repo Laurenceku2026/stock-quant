@@ -25,6 +25,7 @@ import gzip
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -200,6 +201,118 @@ def save_hist_compact(data):
     os.replace(tmp, p)
 
 
+# ==================== 云端日线快照 hist_pack（供 Streamlit App 秒级载入） ====================
+
+HIST_PACK_BUCKET = os.environ.get("SIM_HIST_PACK_BUCKET", "stock-cache")
+HIST_PACK_OBJECT = os.environ.get("SIM_HIST_PACK_OBJECT", "hist_pack.npz")
+_PACK_UPLOADING = threading.Event()
+
+
+def build_hist_pack(compact):
+    """紧凑日线 -> numpy 数组：(n_stock, n_day*4) int32 [high, low, close, vol]
+    价格以分为单位取整（两位小数无损），成交量取整；valid 为剔除上市前占位后的有效日线数。"""
+    import numpy as np
+    dates = compact.get("dates") or []
+    bars = compact.get("bars") or {}
+    codes = sorted(bars.keys())
+    n_d, n_s = len(dates), len(codes)
+    mat = np.zeros((n_s, n_d * 4), dtype=np.int32)
+    valid = np.zeros(n_s, dtype=np.int16)
+    for i, c in enumerate(codes):
+        arr = bars.get(c)
+        if not arr:
+            continue
+        a = np.asarray(arr, dtype=np.float64).reshape(-1, 5)[:n_d]
+        m = len(a)
+        if m <= 0:
+            continue
+        mat[i, 0:4 * m:4] = np.rint(a[:, 1] * 100).astype(np.int32)
+        mat[i, 1:4 * m:4] = np.rint(a[:, 2] * 100).astype(np.int32)
+        mat[i, 2:4 * m:4] = np.rint(a[:, 3] * 100).astype(np.int32)
+        mat[i, 3:4 * m:4] = np.rint(a[:, 4]).astype(np.int32)
+        # 引擎在上市前用首日行情占位：前导与首根完全相同的 bar 不计入有效日线
+        first = a[0]
+        same = np.all(a == first, axis=1)
+        lead = 0
+        while lead < m and same[lead]:
+            lead += 1
+        valid[i] = max(0, m - max(0, lead - 1))
+    return mat, valid, dates, codes
+
+
+def upload_hist_pack(path=None):
+    """覆盖上传 hist_pack.npz 到 Supabase Storage（App 通过 ETag 判断是否更新）"""
+    path = path or _cache_path("hist_pack.npz")
+    if not (SUPABASE_URL and SUPABASE_KEY) or not os.path.exists(path):
+        return False
+    with open(path, "rb") as f:
+        data = f.read()
+    url = f"{SUPABASE_URL}/storage/v1/object/{HIST_PACK_BUCKET}/{HIST_PACK_OBJECT}"
+    req = urllib.request.Request(url, data=data, method="POST", headers={
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "apikey": SUPABASE_KEY,
+        "Content-Type": "application/octet-stream",
+        "x-upsert": "true",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            log(f"hist_pack 已上传云端 {HIST_PACK_BUCKET}/{HIST_PACK_OBJECT}: "
+                f"{len(data) / 1024 / 1024:.2f}MB HTTP {resp.status}")
+            return True
+    except Exception as e:
+        log(f"⚠️ hist_pack 上传失败（App 将自动回退 Tushare）: {str(e)[:140]}")
+        return False
+
+
+def _export_and_upload_hist_pack(compact):
+    try:
+        import numpy as np
+    except Exception as e:
+        log(f"⚠️ 跳过 hist_pack 导出（缺少 numpy）: {e}")
+        return
+    path = _cache_path("hist_pack.npz")
+    try:
+        mat, valid, dates, codes = build_hist_pack(compact)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            np.savez_compressed(
+                f,
+                day=np.array([str(compact.get("day") or "")]),
+                last_trade_day=np.array([str(compact.get("last_trade_day") or "")]),
+                dates=np.array([str(x) for x in dates]),
+                codes=np.array(codes),
+                bars=mat,
+                valid=valid,
+            )
+        os.replace(tmp, path)
+        log(f"hist_pack 本地生成: {len(codes)} 只 × {len(dates)} 日 / "
+            f"{os.path.getsize(path) / 1024 / 1024:.2f}MB")
+        if upload_hist_pack(path):
+            save_cache("hist_pack_meta.json", {"day": compact.get("day"), "uploaded_at": time.time()})
+    except Exception as e:
+        log(f"⚠️ hist_pack 导出失败（保留旧包，App 自动回退 Tushare）: {str(e)[:140]}")
+
+
+def schedule_hist_pack(compact):
+    """每日后台生成并上传 hist_pack：不阻塞引擎主循环，失败不影响模拟盘与推送"""
+    if not compact:
+        return
+    meta = load_cache("hist_pack_meta.json", max_age_sec=172800)
+    if meta and meta.get("day") == compact.get("day") and os.path.exists(_cache_path("hist_pack.npz")):
+        return
+    if _PACK_UPLOADING.is_set():
+        return
+    _PACK_UPLOADING.set()
+
+    def _work():
+        try:
+            _export_and_upload_hist_pack(compact)
+        finally:
+            _PACK_UPLOADING.clear()
+
+    threading.Thread(target=_work, daemon=True, name="hist-pack-export").start()
+
+
 # ==================== 每日数据刷新（双源：Tushare 历史 + 富途板块） ====================
 
 def _extract_ohlc(hist_compact, code, today):
@@ -303,6 +416,7 @@ def refresh_daily_data(force=False, hist_compact=None):
 
     compact = {"day": day, "last_trade_day": trade_days[-1], "dates": dates, "bars": bars}
     save_hist_compact(compact)
+    schedule_hist_pack(compact)
     reduction = sorted(core.get_reduction_codes(trade_days[-1], lookback_days=180))
 
     # 4) 富途活跃板块指数订阅目标（富途异常不阻断 Tushare 日线刷新）
@@ -1127,6 +1241,15 @@ def main():
         log(f"⚠️ 首次每日刷新失败（进入主循环重试）: {str(e)[:140]}")
         daily = {}
     daily["hist_compact"] = hist_compact or load_hist_compact()
+    # 若当日 hist_pack 尚未生成/上传（如首次部署或上传失败），启动后后台补传
+    try:
+        _hc = daily.get("hist_compact")
+        if _hc:
+            _hc.setdefault("day", daily.get("day"))
+            _hc.setdefault("last_trade_day", daily.get("last_trade_day"))
+            schedule_hist_pack(_hc)
+    except Exception as e:
+        log(f"⚠️ hist_pack 定时任务启动失败（不影响引擎）: {str(e)[:120]}")
     daily_by_market = {mk: (daily if mk == "A股" else {}) for mk in MARKETS}
     log("常驻三市场实时模拟盘引擎已启动（A股/港股/美股 · 富途实时热点 + 主线四层共振 + 短线买卖规则 + 准时微信推送）")
 

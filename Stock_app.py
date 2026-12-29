@@ -6172,6 +6172,103 @@ def _global_hot_members(market):
     return out
 
 
+# ==================== A股全市场日线云端快照（ECS 每日导出 → Supabase Storage） ====================
+# 背景：网页端选股原先每次冷启动都要从 Tushare 按交易日拉 265 天全市场日线（约 40–60 秒）。
+# 现在 ECS 引擎每日把同一份 hist_all 导出为 numpy 压缩包（约 12MB）上传到 Supabase Storage，
+# 网页端直接下载并本地还原候选池日线（约 3–5 秒）；快照缺失/过期/下载失败时自动回退 Tushare。
+
+_HIST_PACK_BUCKET = "stock-cache"
+_HIST_PACK_OBJECT = "hist_pack.npz"
+_HIST_PACK_CACHE = {}   # {"etag": str, "pack": dict, "ts": float}
+_HIST_PACK_LOCK = threading.Lock()
+
+
+def _hist_pack_url():
+    return f"{(SUPABASE_URL or '').rstrip('/')}/storage/v1/object/{_HIST_PACK_BUCKET}/{_HIST_PACK_OBJECT}"
+
+
+def _hist_pack_headers():
+    return {"Authorization": f"Bearer {SUPABASE_SECRET_KEY}", "apikey": SUPABASE_SECRET_KEY}
+
+
+def _load_hist_pack():
+    """读取最新云端日线快照（进程内按 ETag 缓存 6 小时）；失败返回 None，由调用方回退 Tushare"""
+    if not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        return None
+    now = time.time()
+    with _HIST_PACK_LOCK:
+        cached = _HIST_PACK_CACHE.get("pack")
+        if cached is not None and now - _HIST_PACK_CACHE.get("ts", 0) < 21600:
+            return cached
+    try:
+        url = _hist_pack_url()
+        head = requests.head(url, headers=_hist_pack_headers(), timeout=(5, 10))
+        if head.status_code != 200:
+            return None
+        etag = head.headers.get("ETag") or head.headers.get("etag") or ""
+        with _HIST_PACK_LOCK:
+            cached = _HIST_PACK_CACHE.get("pack")
+            if cached is not None and etag and etag == _HIST_PACK_CACHE.get("etag"):
+                _HIST_PACK_CACHE["ts"] = now
+                return cached
+        resp = requests.get(url, headers=_hist_pack_headers(), timeout=(5, 30))
+        if resp.status_code != 200 or len(resp.content) < 1024:
+            return None
+        import io
+        z = np.load(io.BytesIO(resp.content), allow_pickle=False)
+        codes = [str(x) for x in z["codes"].tolist()]
+        pack = {
+            "day": str(z["day"][0]) if "day" in z else "",
+            "last_trade_day": str(z["last_trade_day"][0]) if "last_trade_day" in z else "",
+            "dates": [str(x) for x in z["dates"].tolist()],
+            "codes": codes,
+            "row": {c: i for i, c in enumerate(codes)},
+            "bars": z["bars"],                                  # (n_stock, n_day*4) int32：高/低/收(分)、量
+            "valid": [int(v) for v in z["valid"].tolist()],     # 剔除上市前占位后的有效日线数
+        }
+        with _HIST_PACK_LOCK:
+            _HIST_PACK_CACHE.update({"etag": etag, "pack": pack, "ts": now})
+        return pack
+    except Exception as e:
+        print(f"云端日线快照读取失败（回退 Tushare）: {str(e)[:140]}")
+        return None
+
+
+def _hist_from_pack(pack, pool):
+    """把云端快照还原为 core.screen 需要的 {code: [bar,...]}（仅候选池股票，跳过上市前占位）"""
+    dates = pack.get("dates") or []
+    if not dates:
+        return None
+    n_d = len(dates)
+    bars_mat = pack["bars"]
+    rows = pack["row"]
+    valid = pack["valid"]
+    hist = {}
+    for code in pool:
+        r = rows.get(code)
+        if r is None:
+            hist[code] = []
+            continue
+        start = n_d - max(0, int(valid[r]))
+        if start >= n_d:
+            hist[code] = []
+            continue
+        row = bars_mat[r]
+        out = []
+        for j in range(start, n_d):
+            b = j * 4
+            hi, lo, cl = int(row[b]), int(row[b + 1]), int(row[b + 2])
+            if cl <= 0:
+                continue
+            out.append({
+                "date": dates[j],
+                "high": hi / 100.0, "low": lo / 100.0, "close": cl / 100.0,
+                "vol": float(row[b + 3]),
+            })
+        hist[code] = out
+    return hist
+
+
 def run_user_screener(
     *,
     hot_days=3,
@@ -6237,6 +6334,9 @@ def run_user_screener(
     # 解禁查询与热点/日线准备并行，避免把数分钟等待串行叠加。
     unlock_pool = ThreadPoolExecutor(max_workers=1) if check_unlock else None
     unlock_future = unlock_pool.submit(core.get_unlock_codes, buy_date, unlock_days) if unlock_pool else None
+    # 云端日线快照与候选池构建并行下载，避免串行等待
+    pack_pool = ThreadPoolExecutor(max_workers=1)
+    pack_future = pack_pool.submit(_load_hist_pack)
 
     resonance_sectors = None
     if resonance_min > 0:
@@ -6315,11 +6415,30 @@ def run_user_screener(
         return [], {"error": "候选池为空，请检查 Tushare 数据或放宽参数"}
 
     hist_days = max(core.HISTORY_TRADING_DAYS, year_ma + 15)
-    _report(30, f"正在拉取 {len(pool)} 只候选股近 {hist_days} 个交易日日线（最耗时的一步）…")
-    hist = core.fetch_history(
-        trade_days, pool, hist_days,
-        progress=lambda p, t: _report(30 + p * 0.40, t),
-    )
+    hist = None
+    hist_source = "tushare"
+    pack = None
+    try:
+        pack = pack_future.result(timeout=25)
+    except Exception:
+        pack = None
+    pack_pool.shutdown(wait=False)
+    if pack:
+        dates = pack.get("dates") or []
+        # 快照最后日期至少要到上一交易日（盘中当日日线本就未出）；过期或长度不足则回退 Tushare
+        need_last = trade_days[-2] if len(trade_days) >= 2 else trade_days[-1]
+        if len(dates) >= hist_days and dates[-1] >= need_last:
+            _report(56, "命中云端日线快照，正在本地还原候选池行情…")
+            hist = _hist_from_pack(pack, pool)
+            if hist is not None:
+                hist_source = "cloud_snapshot"
+                _report(72, "云端日线快照还原完成")
+    if hist is None:
+        _report(30, f"正在拉取 {len(pool)} 只候选股近 {hist_days} 个交易日日线（最耗时的一步）…")
+        hist = core.fetch_history(
+            trade_days, pool, hist_days,
+            progress=lambda p, t: _report(30 + p * 0.40, t),
+        )
     reduction_codes = set()
     if check_reduction:
         _report(72, f"正在查询未来 {reduction_days} 天内减持公告…")
@@ -6362,6 +6481,7 @@ def run_user_screener(
         "unlock_error": core.LAST_UNLOCK_ERROR,
         "resonance_sectors": len(resonance_sectors) if resonance_sectors else 0,
         "futu_live": futu_live_count,
+        "hist_source": hist_source,
         "funnel": funnel,
     }
     _report(100, f"选股完成，符合条件 {len(results)} 只")
@@ -6774,7 +6894,7 @@ def render_user_screener():
     with col_run:
         run_btn = guard_button("🔍 开始选股", type="primary", key="scr_run_btn", use_container_width=True)
     with col_note:
-        st.caption("专业版无限使用，免费用户可试用 30 次 · 日线 265 交易日，并发加速后约 40–60 秒")
+        st.caption("专业版无限使用，免费用户可试用 30 次 · 日线 265 交易日；命中云端快照约 5–15 秒，快照不可用时自动回退 Tushare 约 40–60 秒")
 
     if run_btn:
         if not consume_free_trial(st.session_state.user_id, st.session_state.get("access_token")):
@@ -6829,6 +6949,7 @@ def render_user_screener():
         st.caption(
             f"📅 信号交易日 {stats.get('buy_date','-')} | 候选池 {stats.get('pool',0)} 只"
             f"（富途实时热点融合 {stats.get('futu_live',0)} 条） | "
+            f"日线源：{'☁️ 云端快照' if stats.get('hist_source') == 'cloud_snapshot' else 'Tushare'} | "
             f"排除减持 {stats.get('reduction',0)} 只 | "
             f"{'严格全条件通过' if is_strict else '质量分达标'} {len(results)} 只"
         )
