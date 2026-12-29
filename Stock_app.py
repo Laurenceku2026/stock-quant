@@ -2718,7 +2718,7 @@ def request_password_reset(email: str) -> tuple:
         resp = requests.post(
             f"{SUPABASE_URL}/auth/v1/recover",
             headers={"apikey": SUPABASE_PUBLISHABLE_KEY, "Content-Type": "application/json"},
-            json={"email": email},
+            json={"email": email, "redirect_to": "https://stock-quant-strategy.streamlit.app/"},
             timeout=20,
         )
         if resp.status_code in (200, 204):
@@ -2806,45 +2806,64 @@ def _handle_auth_recovery_redirect():
     st.session_state["_auth_recovery_js_injected"] = True
 
 
+def _verify_recovery_token(token_hash: str = "", access_token: str = ""):
+    """把 recovery token_hash 换成 access_token；旧版 access_token 链接也兼容。"""
+    headers = {"apikey": SUPABASE_PUBLISHABLE_KEY, "Content-Type": "application/json"}
+    try:
+        if token_hash:
+            resp = requests.post(
+                f"{SUPABASE_URL}/auth/v1/verify",
+                headers=headers,
+                json={"type": "recovery", "token_hash": token_hash},
+                timeout=20,
+            )
+            if resp.status_code == 200:
+                data = resp.json() or {}
+                return str(data.get("access_token") or "")
+            return ""
+        if access_token:
+            headers["Authorization"] = f"Bearer {access_token}"
+            resp = requests.get(f"{SUPABASE_URL}/auth/v1/user", headers=headers, timeout=20)
+            return access_token if resp.status_code == 200 else ""
+    except Exception as e:
+        print(f"验证密码重置链接失败: {str(e)[:160]}")
+    return ""
+
+
 def _process_auth_recovery_callback():
-    """处理密码重置邮件回调：过期提示 / 验证 recovery token / 进入设置新密码页"""
+    """处理密码重置邮件回调：支持 token_hash（推荐）与旧版 access_token。"""
     qp = st.query_params
-    if qp.get("_sb_auth_cb") != "1":
-        return
+    callback_type = str(qp.get("type") or "")
+    token_hash = str(qp.get("token_hash") or "")
+    access_token = str(qp.get("access_token") or "")
     error_code = str(qp.get("error_code") or "")
     error_desc = str(qp.get("error_description") or "")
-    if error_code == "otp_expired" or "expired" in error_desc.lower() or "invalid" in error_desc.lower():
-        try:
-            st.query_params.clear()
-        except Exception:
-            pass
+    is_recovery = callback_type == "recovery" and bool(token_hash or access_token)
+    is_auth_error = qp.get("_sb_auth_cb") == "1" and (
+        error_code == "otp_expired" or "expired" in error_desc.lower() or "invalid" in error_desc.lower()
+    )
+    if not is_recovery and not is_auth_error:
+        return
+
+    # 先把敏感参数从地址栏清除，再异步验证；验证失败时给出重新发送入口。
+    try:
+        st.query_params.clear()
+    except Exception:
+        pass
+    if is_auth_error:
         st.session_state["_auth_notice"] = "重置密码链接已过期或无效，请重新发送重置邮件"
         _open_forgot_password_dialog()
         return
 
-    token = qp.get("access_token")
-    if str(qp.get("type") or "") == "recovery" and token:
-        try:
-            st.query_params.clear()
-        except Exception:
-            pass
-        headers = {
-            "apikey": SUPABASE_PUBLISHABLE_KEY,
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        }
-        valid = False
-        try:
-            r = requests.get(f"{SUPABASE_URL}/auth/v1/user", headers=headers, timeout=20)
-            valid = r.status_code == 200
-        except Exception:
-            valid = False
-        if valid:
-            st.session_state["_recovery_access_token"] = token
-            st.session_state["_recovery_pending"] = True
-        else:
-            st.session_state["_auth_notice"] = "重置链接无效或已过期，请重新发送重置邮件"
-            _open_forgot_password_dialog()
+    token = _verify_recovery_token(token_hash=token_hash, access_token=access_token)
+    if token:
+        st.session_state["_recovery_access_token"] = token
+        st.session_state["_recovery_pending"] = True
+    else:
+        st.session_state["_recovery_pending"] = False
+        st.session_state["_recovery_access_token"] = None
+        st.session_state["_auth_notice"] = "重置链接无效或已过期，请重新发送重置邮件"
+        _open_forgot_password_dialog()
 
 
 def render_reset_password_form():
@@ -9307,8 +9326,8 @@ def send_password_reset_email(email: str) -> tuple:
             "apikey": SUPABASE_PUBLISHABLE_KEY,
             "Content-Type": "application/json"
         }
-        data = {"email": email}
-        response = requests.post(url, headers=headers, json=data)
+        data = {"email": email, "redirect_to": "https://stock-quant-strategy.streamlit.app/"}
+        response = requests.post(url, headers=headers, json=data, timeout=20)
         
         if response.status_code == 200:
             return True, f"密码重置邮件已发送至 {email}"
