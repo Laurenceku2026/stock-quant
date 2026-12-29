@@ -23,7 +23,7 @@ import pickle
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -91,6 +91,49 @@ def yahoo_kline(code, market, rng="2y"):
         return []
 
 
+_FUTU_CTX = None
+_FUTU_LOCK = __import__("threading").Lock()
+
+
+def futu_kline(code, market, days=HIST_DAYS):
+    """ECS 优先使用本机富途 OpenD 历史日线，避免阿里云出口访问 Yahoo/东财超时。"""
+    global _FUTU_CTX
+    if not (os.environ.get("FUTU_HOST") or os.environ.get("FUTU_PORT")):
+        return []
+    try:
+        from futu import OpenQuoteContext, KLType, AuType, RET_OK
+        with _FUTU_LOCK:
+            if _FUTU_CTX is None:
+                _FUTU_CTX = OpenQuoteContext(
+                    os.environ.get("FUTU_HOST", "127.0.0.1"),
+                    int(os.environ.get("FUTU_PORT", "11111")),
+                )
+            end = datetime.now().strftime("%Y-%m-%d")
+            start = (datetime.now() - timedelta(days=max(days * 2, 400))).strftime("%Y-%m-%d")
+            ret, data, _ = _FUTU_CTX.request_history_kline(
+                mp.futu_code(code), start=start, end=end,
+                ktype=KLType.K_DAY, autype=AuType.QFQ, max_count=1000,
+            )
+        if ret != RET_OK or data is None or data.empty:
+            return []
+        rows = []
+        for _, r in data.iterrows():
+            try:
+                rows.append({
+                    "date": str(r["time_key"])[:10],
+                    "open": float(r["open"]), "close": float(r["close"]),
+                    "high": float(r["high"]), "low": float(r["low"]),
+                    "volume": float(r.get("volume") or 0),
+                    "amount": float(r.get("turnover") or 0),
+                    "pct": float(r.get("change_rate") or 0),
+                })
+            except Exception:
+                continue
+        return rows
+    except Exception:
+        return []
+
+
 def cache_path(market):
     tag = "hk" if market == "港股" else "us"
     return os.path.join(CACHE_DIR, f"global_{tag}.pkl")
@@ -139,7 +182,9 @@ def build_data(market, log=print):
 
     def _fetch(q):
         code = q["code"]
-        bars = yahoo_kline(code, market)
+        bars = futu_kline(code, market)
+        if len(bars) < 200:
+            bars = yahoo_kline(code, market)
         if len(bars) < 200:
             try:
                 bars = mdata.em_kline(code, days=HIST_DAYS)
@@ -151,6 +196,8 @@ def build_data(market, log=print):
         for code, bars in ex.map(_fetch, ordered):
             if len(bars) >= 200:
                 bars_map[code] = bars
+    if not bars_map:
+        raise RuntimeError(f"{market} 日线数据为空：富途 OpenD / Yahoo / 东财均未返回有效数据")
     dates = sorted({b["date"] for bars in bars_map.values() for b in bars})
     data = {"market": market, "quotes": ordered, "bars_map": bars_map, "dates": dates,
             "pool_source": pool_source, "built_at": datetime.now().isoformat(timespec="seconds")}
