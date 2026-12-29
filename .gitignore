@@ -222,3 +222,6 @@ Secret.txt
 **/Secret.txt
 .env
 *.pem
+
+# 优化器本地数据缓存
+.opt_cache/

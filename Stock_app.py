@@ -6745,12 +6745,22 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
     """三处（用户选股 / 实时监控 / 历史回溯）统一策略设置：按市场隔离参数与规则，预设全部可输入"""
     mk = current_market()
     prof = mp.get_profile(mk)
-    d = {**market_strategy_defaults(mk), **(defaults or {})}
+    d = market_strategy_defaults(mk)
+    if not defaults:
+        # 用户选股 / 历史回溯：默认沿用本人已保存的策略方案（应用过优化参数则直接用优化方案）
+        _uid = st.session_state.get("user_id")
+        _saved = _user_strategy_profile(_uid, mk) if _uid else {}
+        if _saved:
+            d.update({kk: vv for kk, vv in _saved.items() if kk in d})
+    d = {**d, **(defaults or {})}
     if d.get("market") and d["market"] != mk:
         d = market_strategy_defaults(mk)  # 切换市场后不沿用旧市场的费用/T+1口径
     d = _sanitize_strategy_defaults(d)
-    k = lambda name: f"{prefix}_{mk}_{name}"
+    ver = int(st.session_state.get(f"_cfgver_{mk}", 0))
+    k = lambda name: f"{prefix}_{mk}_{ver}_{name}"
     is_a = mk == "A股"
+
+    _render_profile_bar(mk)
 
     with st.expander(f"⚙️ 选股规则（严格 6 条 AND · {mk}，预设可改）", expanded=screen_expanded):
         st.caption("✅ 默认口径（已回测验证优于放松档）：**严格 6 条 AND 一票否决** —— 年线位置、主线题材、"
@@ -6890,7 +6900,9 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
         "buy_on": buy_on, "slippage_pct": slippage_pct,
         "commission_rate": commission_rate, "min_commission": float(prof["min_commission"]),
         "stamp_tax_rate": stamp_tax_rate, "t_plus_1": t_plus_1,
-        "_rule_version": 2,
+        "_rule_version": 3,
+        "_profile_source": d.get("_profile_source", ""),
+        "_profile_applied_at": d.get("_profile_applied_at", ""),
     }
     st.session_state[f"{prefix}_cfg"] = cfg
     return cfg
@@ -7209,6 +7221,164 @@ def _sim_params_defaults(user_id, market="A股"):
     except Exception:
         pass
     return {}
+
+
+# ---- 策略方案：离线优化参数 → 用户本人一键应用 / 重置（按 user_id 隔离） ----
+
+OPTIMIZER_REPORT_PATH = _os.path.join(_SCRIPTS_DIR, "optimizer_report.json")
+_OPTIMIZED_FIELDS = ("j_threshold", "sell_high_open_1_pct", "sell_high_open_2_pct",
+                     "breakout_pct", "max_3day_gain", "max_day_gain")
+
+
+def load_optimizer_report():
+    """读取离线优化器报告 scripts/optimizer_report.json；文件不存在/损坏返回 {}"""
+    try:
+        with open(OPTIMIZER_REPORT_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _profile_cache_key(user_id, market):
+    return f"_strategy_profile::{user_id}::{market}"
+
+
+def _user_strategy_profile(user_id, market="A股", refresh=False):
+    """当前登录用户本人已保存的策略参数（按 user_id + 市场隔离）；未保存过返回 {}，带会话缓存"""
+    if not user_id:
+        return {}
+    ck = _profile_cache_key(user_id, market)
+    if not refresh and ck in st.session_state:
+        return st.session_state[ck]
+    p = _sim_params_defaults(user_id, market) or {}
+    st.session_state[ck] = p
+    return p
+
+
+def _save_user_strategy_profile(user_id, market, params):
+    """只写当前登录用户自己的 sim_accounts 行（user_id 精确匹配），不影响其他用户，
+    也不改动该账户的资金/持仓/启停状态；返回 (ok, msg)"""
+    if not user_id:
+        return False, "请先登录"
+    uid = _sim_uid(user_id, market)
+    eq = encode_supabase_eq(uid)
+    payload = {**params, "market": market}
+    payload.setdefault("_rule_version", STRATEGY_DEFAULTS.get("_rule_version", 3))
+    try:
+        rows = _sim_sb_get(f"sim_accounts?user_id=eq.{eq}&select=user_id")
+        if rows:
+            resp = requests.patch(
+                f"{SUPABASE_URL}/rest/v1/sim_accounts?user_id=eq.{eq}",
+                headers={**get_supabase_headers(use_secret=True), "Prefer": "return=minimal"},
+                json={"params": payload, "updated_at": datetime.now().isoformat()},
+                timeout=(5, 15),
+            )
+        else:
+            resp = _sim_sb_upsert("sim_accounts", {
+                "user_id": uid,
+                "start_cash": float(payload.get("start_cash", STRATEGY_DEFAULTS["start_cash"])),
+                "enabled": False, "params": payload, "updated_at": datetime.now().isoformat(),
+            }, "user_id")
+    except Exception as e:
+        return False, str(e)[:150]
+    ok = resp.status_code in (200, 201, 204)
+    if ok:
+        st.session_state.pop(_profile_cache_key(user_id, market), None)
+    return ok, resp.text[:150]
+
+
+def _bump_cfg_version(market):
+    """参数方案变更后让各页参数控件按新默认值重建（避免旧控件状态残留）"""
+    key = f"_cfgver_{market}"
+    st.session_state[key] = int(st.session_state.get(key, 0)) + 1
+
+
+def _render_profile_bar(market):
+    """策略方案条：应用离线优化参数 / 重置回系统预设（仅作用于当前登录用户本人）"""
+    user_id = st.session_state.get("user_id")
+    report = load_optimizer_report()
+    opt = {k: v for k, v in (report.get("optimized_params") or {}).items() if k in _OPTIMIZED_FIELDS}
+    saved = _user_strategy_profile(user_id, market) if user_id else {}
+    is_opt = saved.get("_profile_source") == "optimized" and bool(opt)
+    applied_at = str(saved.get("_profile_applied_at") or "")
+    accepted = str(report.get("recommendation") or "") == "apply"
+
+    if is_opt:
+        st.success(f"✨ 当前策略方案：**已应用优化参数**（{applied_at}）｜保存于你的账号，仅对自己生效")
+    else:
+        st.caption("🧩 当前策略方案：**系统预设**（严格 6 条 AND · 解禁 30 天）｜可一键应用优化参数，仅保存到你自己账号")
+
+    if not report or not opt:
+        st.caption("尚未生成离线优化报告（scripts/optimizer_report.json），暂只能使用系统预设。")
+        return
+
+    c1, c2, c3 = st.columns([1.15, 1.25, 3.6], vertical_alignment="center")
+    with c1:
+        apply_clicked = guard_button("✨ 应用优化参数", key=f"prof_apply_{market}", use_container_width=True)
+    with c2:
+        reset_clicked = guard_button("↩️ 重置为系统预设", key=f"prof_reset_{market}",
+                                     disabled=not user_id, use_container_width=True)
+    with c3:
+        diff = " · ".join(f"{lbl} {fmt.format(opt[k])}" for k, (lbl, fmt) in (
+            ("j_threshold", ("J上限", "{:.0f}")),
+            ("sell_high_open_1_pct", ("高开卖①%", "{:.1f}")),
+            ("sell_high_open_2_pct", ("高开卖②%", "{:.1f}")),
+            ("breakout_pct", ("突破阈值%", "{:.1f}")),
+            ("max_3day_gain", ("3日涨幅≤%", "{:.1f}")),
+            ("max_day_gain", ("当日涨幅≤%", "{:.1f}")),
+        ) if k in opt)
+        test = ((report.get("optimized") or {}).get("test") or {})
+        st.caption(
+            f"优化器报告（{report.get('generated_at', '-')[:16].replace('T', ' ')}）：{diff} ｜ "
+            f"样本外 {test.get('ret', 0):+.2f}%（{test.get('trades', 0)} 笔）｜ "
+            + ("✅ 已通过样本外验收" if accepted else "⚠️ 样本外未通过验收，应用后仅作观察，不建议作为默认")
+        )
+        st.caption("应用后对「用户选股 / 实时模拟盘 / 历史回溯」同时生效（同一套策略参数）；实时模拟盘在下一次盘中扫描起按新参数执行。")
+
+    if apply_clicked:
+        if not user_id:
+            st.warning("请先登录后再保存到个人账号")
+        else:
+            base = market_strategy_defaults(market)
+            existing = dict(saved or {})
+            if existing.get("market") not in (None, market):
+                existing = {}
+            new = {**base, **{k: v for k, v in existing.items() if k in base}}
+            new.update(opt)
+            new.update({
+                "market": market,
+                "_profile_source": "optimized",
+                "_profile_applied_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "_profile_report_at": str(report.get("generated_at") or ""),
+            })
+            ok, msg = _save_user_strategy_profile(user_id, market, new)
+            if ok:
+                _bump_cfg_version(market)
+                st.rerun()
+            else:
+                st.error(f"保存失败：{msg}")
+
+    if reset_clicked:
+        if not user_id:
+            st.warning("请先登录后再重置")
+        else:
+            base = market_strategy_defaults(market)
+            existing = dict(saved or {})
+            if existing.get("start_cash") is not None:
+                base["start_cash"] = float(existing["start_cash"])
+            base.update({
+                "market": market,
+                "_profile_source": "baseline",
+                "_profile_applied_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "_profile_report_at": "",
+            })
+            ok, msg = _save_user_strategy_profile(user_id, market, base)
+            if ok:
+                _bump_cfg_version(market)
+                st.rerun()
+            else:
+                st.error(f"重置失败：{msg}")
 
 
 # ---- 实时模拟盘 Supabase 读写 ----
