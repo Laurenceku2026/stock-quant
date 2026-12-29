@@ -404,6 +404,52 @@ stripe.api_key = STRIPE_SECRET_KEY
 DEEPSEEK_API_KEY = st.secrets.get("DEEPSEEK_API_KEY", "")
 DEEPSEEK_BASE_URL = st.secrets.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
 DEEPSEEK_MODEL = st.secrets.get("DEEPSEEK_MODEL", "deepseek-chat")
+_DEEPSEEK_DISABLED = False  # 模型/密钥/额度异常时熔断，避免每个页面反复等待或中断主流程
+
+
+def _deepseek_chat(prompt: str, max_tokens: int = 1200, timeout: int = 5) -> str:
+    """DeepSeek 可选文本润色：模型错误时自动回退 deepseek-chat，全部失败则静默降级为空串。
+    任何异常都不会向上抛出，绝不导致选股或页面退出。
+    """
+    global _DEEPSEEK_DISABLED
+    if _DEEPSEEK_DISABLED or not DEEPSEEK_API_KEY:
+        return ""
+    import json as _json
+    import urllib.error as _urllib_error
+    import urllib.request as _urllib_request
+    models = [DEEPSEEK_MODEL or "deepseek-chat"]
+    if models[0] != "deepseek-chat":
+        models.append("deepseek-chat")
+    url = DEEPSEEK_BASE_URL.rstrip("/") + "/chat/completions"
+    for model in models:
+        try:
+            payload = _json.dumps({
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.1,
+                "max_tokens": max_tokens,
+            }).encode("utf-8")
+            req = _urllib_request.Request(url, data=payload, headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+            })
+            with _urllib_request.urlopen(req, timeout=timeout) as resp:
+                j = _json.load(resp)
+            return (j.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
+        except _urllib_error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="ignore")[:200]
+            except Exception:
+                pass
+            print(f"[deepseek] 模型 {model} 调用失败 HTTP {e.code}: {body}")
+            if e.code in (400, 401, 403, 404):
+                continue  # 模型名不存在 / 密钥或额度问题，尝试默认模型
+        except Exception as e:
+            print(f"[deepseek] 模型 {model} 调用跳过（降级）: {str(e)[:100]}")
+            break
+    _DEEPSEEK_DISABLED = True
+    return ""
 
 # ==================== Tushare 配置 ====================
 TUSHARE_TOKEN = st.secrets.get("TUSHARE_TOKEN", "")
@@ -5959,38 +6005,24 @@ def _deepseek_translate_titles_batch(lines: str):
     """批量英译中并按批次进程级缓存，避免每个新访客重复等待 DeepSeek 拖慢首页"""
     if not DEEPSEEK_API_KEY or not lines:
         return {}
-    import json as _json, re as _re, urllib.request
+    import re as _re
     count = len(lines.splitlines())
     prompt = (
         "你是财经新闻编译。把下列英文财经标题逐条译成简体中文，保留公司名、指数、数字与代码原意，"
         "不增改事实，不写解释。严格按「序号. 译文」每行一条输出，共 "
         f"{count} 条：\n{lines}"
     )
-    try:
-        payload = _json.dumps({
-            "model": DEEPSEEK_MODEL,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.1, "max_tokens": 1200,
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            DEEPSEEK_BASE_URL.rstrip("/") + "/chat/completions",
-            data=payload,
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            j = _json.load(resp)
-        text = (j.get("choices") or [{}])[0].get("message", {}).get("content", "")
-        mapped = {}
-        for line in str(text).splitlines():
-            m = _re.match(r"^\s*(\d+)\s*[.、)]\s*(.+)$", line)
-            if m:
-                k = int(m.group(1)) - 1
-                if 0 <= k < count:
-                    mapped[k] = m.group(2).strip()
-        return mapped
-    except Exception as e:
-        print(f"[news] 英文标题中文翻译跳过（降级英文原题）: {str(e)[:100]}")
+    text = _deepseek_chat(prompt, max_tokens=1200, timeout=5)
+    if not text:
         return {}
+    mapped = {}
+    for line in str(text).splitlines():
+        m = _re.match(r"^\s*(\d+)\s*[.、)]\s*(.+)$", line)
+        if m:
+            k = int(m.group(1)) - 1
+            if 0 <= k < count:
+                mapped[k] = m.group(2).strip()
+    return mapped
 
 
 def _translate_news_titles(news: List[Dict]) -> List[Dict]:
@@ -6136,13 +6168,25 @@ def run_user_screener(
     check_reduction=True,
     use_futu_live=True,
     mainline_only=True,
+    progress=None,
 ):
-    """执行用户自定义选股，返回 (results, stats)；A股走 Tushare，港美股走东财+富途热点适配口径"""
+    """执行用户自定义选股，返回 (results, stats)；A股走 Tushare，港美股走东财+富途热点适配口径
+    progress: 可选回调 (pct:int, text:str)，用于页面实时进度条
+    """
+    def _report(pct, text):
+        if progress:
+            try:
+                progress(max(0, min(100, int(pct))), text)
+            except Exception:
+                pass
+
     mk = current_market()
     if mk != "A股":
+        _report(5, f"正在获取 {mk} 主线与热点板块…")
         hot_members = _global_hot_members(mk)
         _allowed, _codes = get_mainline_scope(mk)
-        return mdata.screen_global_market(
+        _report(20, f"正在拉取 {mk} 候选股日线行情…")
+        res = mdata.screen_global_market(
             mk, hot_days=hot_days, topn=topn, max_members=max_members,
             year_ma=year_ma, half_ma=half_ma, breakout_pct=breakout_pct,
             min_streak=min_streak, j_threshold=j_threshold,
@@ -6150,11 +6194,15 @@ def run_user_screener(
             include_hot_sectors=include_hot_sectors, include_leaders=include_leaders,
             mainline_only=mainline_only, allowed_codes=_codes, hot_members=hot_members,
         )
+        _report(100, f"{mk} 选股完成")
+        return res
+    _report(2, "正在读取 A 股交易日历…")
     core = _load_signal_core()
     trade_days = core.get_trade_days()
     if len(trade_days) < max(year_ma + 15, 100):
         return [], {"error": f"交易日不足（仅 {len(trade_days)} 天）"}
     buy_date = trade_days[-1]
+    _report(5, f"信号交易日 {buy_date}，正在并行启动未来解禁与热点数据查询…")
     # 解禁查询与热点/日线准备并行，避免把数分钟等待串行叠加。
     unlock_pool = ThreadPoolExecutor(max_workers=1) if check_unlock else None
     unlock_future = unlock_pool.submit(core.get_unlock_codes, buy_date, unlock_days) if unlock_pool else None
@@ -6162,6 +6210,7 @@ def run_user_screener(
     resonance_sectors = None
     if resonance_min > 0:
         try:
+            _report(6, "正在计算真热点多周期共振…")
             true_hot = get_true_hot_sectors(limit=300)
             resonance_sectors = {str(r.get("name", "")): int(r.get("resonance", 0)) for r in true_hot}
         except Exception:
@@ -6182,9 +6231,11 @@ def run_user_screener(
         include_ma=include_ma,
         resonance_min=resonance_min,
         resonance_sectors=resonance_sectors,
+        progress=lambda p, t: _report(5 + p * 0.20, t),
     )
     futu_live_count = 0
     if use_futu_live:
+        _report(26, "正在融合富途实时热点与主线龙头…")
         # 双源融合：从 Supabase 读取 ECS 富途实时热点 TOP15 + 实时龙头，无需 App 直连 ECS
         try:
             for sec in get_futu_live_hot():
@@ -6217,6 +6268,7 @@ def run_user_screener(
             print(f"融合富途实时热点失败（降级为 Tushare 日线热点）: {e}")
 
     if mainline_only:
+        _report(28, "正在限定主线龙头与热点板块范围…")
         # 只保留市场主线 / 热点板块 / 10大龙头 / 富途实时热点成分与龙头
         allowed, allowed_codes = get_mainline_scope()
         pool = {
@@ -6232,14 +6284,23 @@ def run_user_screener(
         return [], {"error": "候选池为空，请检查 Tushare 数据或放宽参数"}
 
     hist_days = max(core.HISTORY_TRADING_DAYS, year_ma + 15)
-    hist = core.fetch_history(trade_days, pool, hist_days)
-    reduction_codes = (
-        core.get_reduction_codes(buy_date, lookback_days=reduction_days)
-        if check_reduction else set()
+    _report(30, f"正在拉取 {len(pool)} 只候选股近 {hist_days} 个交易日日线（最耗时的一步）…")
+    hist = core.fetch_history(
+        trade_days, pool, hist_days,
+        progress=lambda p, t: _report(30 + p * 0.40, t),
     )
-    unlock_codes = unlock_future.result() if unlock_future else set()
+    reduction_codes = set()
+    if check_reduction:
+        _report(72, f"正在查询未来 {reduction_days} 天内减持公告…")
+        reduction_codes = core.get_reduction_codes(buy_date, lookback_days=reduction_days)
+    if unlock_future:
+        _report(76, "正在等待未来解禁数据核对…")
+        unlock_codes = unlock_future.result()
+    else:
+        unlock_codes = set()
     if unlock_pool:
         unlock_pool.shutdown(wait=False)
+    _report(86, "正在按 6 条件逐只筛选并计算指标…")
     results = core.screen(
         hist, pool, reduction_codes,
         year_ma=year_ma,
@@ -6267,6 +6328,7 @@ def run_user_screener(
         "resonance_sectors": len(resonance_sectors) if resonance_sectors else 0,
         "futu_live": futu_live_count,
     }
+    _report(100, f"选股完成，符合条件 {len(results)} 只")
     return results, stats
 
 
@@ -6510,7 +6572,7 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
         with c3:
             min_streak = st.number_input("MACD红柱连续天数", 1, 10, int(d["min_streak"]), key=k("streak"))
             j_threshold = st.number_input("KDJ J 上限", 20, 100, int(d["j_threshold"]), key=k("j"))
-            reduction_days = st.number_input("无减持回溯天数", 30, 365, int(d["reduction_days"]), key=k("red_days")) if is_a else int(d["reduction_days"])
+            reduction_days = st.number_input("未来无减持的天数", 30, 365, int(d["reduction_days"]), key=k("red_days")) if is_a else int(d["reduction_days"])
         b1, b2, b3, b4 = st.columns(4)
         with b1:
             inc_hot = st.checkbox("基于热点板块成分股", bool(d["include_hot_sectors"]), key=k("inc_hot"))
@@ -6521,7 +6583,7 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
         with b4:
             use_res = st.checkbox("短中长共振", int(d.get("resonance_min", 0)) > 0, key=k("use_res"))
         resonance_min = st.slider("最少共振周期数（满分4）", 2, 4, int(d.get("resonance_min", 3) or 3), key=k("res_min")) if use_res else 0
-        check_reduction = st.checkbox("排除近半年内股东减持", bool(d["check_reduction"]), key=k("chk_red")) if is_a else False
+        check_reduction = st.checkbox(f"排除未来 {int(reduction_days)} 天内减持", bool(d["check_reduction"]), key=k("chk_red")) if is_a else False
         check_unlock = st.checkbox(f"排除未来 {int(d['unlock_days'])} 天内已公告解禁", bool(d["check_unlock"]), key=k("chk_unlock")) if is_a else False
         r1, r2 = st.columns(2)
         with r1:
@@ -6531,6 +6593,8 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
         mainline_only = st.checkbox("只做主线龙头（主线+热点板块+10大龙头成分内筛选）", bool(d["mainline_only"]), key=k("mainline_only"))
         st.caption(f"📌 {prof['screener_desc']}")
         st.caption("口径说明：用户选股/历史回溯使用信号日收盘价；实时监控使用提醒时点的盘中价。MACD 要求整个红柱区间逐日变长。")
+        if is_a:
+            st.caption("减持/解禁口径：未来无减持按近 N 天已公告减持计划/减持记录排除；未来解禁按 Tushare 已公告解禁日排除，数据缺失时会停止筛选并提示。")
 
     with st.expander(f"📐 短线买卖规则（{'六维' if is_a else '六维资金催化'}买入+卖出条件，预设可改）", expanded=rules_expanded):
         short_rules = st.checkbox(
@@ -6665,25 +6729,36 @@ def render_user_screener():
         if not consume_free_trial(st.session_state.user_id, st.session_state.get("access_token")):
             st.warning("免费 30 次已用完，请升级专业版")
         else:
-            with st.spinner("正在拉取热点板块、日线和解禁数据，按 6 条件筛选中..."):
-                try:
-                    res, stats = run_user_screener(
-                        hot_days=cfg["hot_days"], topn=cfg["topn"], max_members=cfg["max_members"],
-                        year_ma=cfg["year_ma"], half_ma=cfg["half_ma"], breakout_pct=cfg["breakout_pct"],
-                        min_streak=cfg["min_streak"], j_threshold=cfg["j_threshold"],
-                        reduction_days=cfg["reduction_days"],
-                        unlock_days=cfg["unlock_days"], check_unlock=cfg["check_unlock"],
-                        max_3day_gain=cfg["max_3day_gain"], max_day_gain=cfg["max_day_gain"],
-                        include_hot_sectors=cfg["include_hot_sectors"], include_leaders=cfg["include_leaders"],
-                        include_ma=cfg["include_ma"], resonance_min=cfg["resonance_min"],
-                        check_reduction=cfg["check_reduction"], mainline_only=cfg["mainline_only"],
-                    )
-                    st.session_state["scr_results"] = res
-                    st.session_state["scr_stats"] = stats
-                    st.session_state["scr_cfg"] = cfg
-                except Exception as e:
-                    st.session_state["scr_results"] = []
-                    st.session_state["scr_stats"] = {"error": str(e)[:200]}
+            # 选股为多步网络计算，使用实时进度条让用户看到每一步，避免误以为卡死而重复点击
+            _bar = st.progress(0)
+            _label = st.empty()
+            _label.caption("⏳ 正在准备选股任务…")
+            def _scr_progress(pct, text):
+                _bar.progress(max(0, min(100, int(pct))))
+                _label.caption(f"⏳ {text}")
+            try:
+                res, stats = run_user_screener(
+                    hot_days=cfg["hot_days"], topn=cfg["topn"], max_members=cfg["max_members"],
+                    year_ma=cfg["year_ma"], half_ma=cfg["half_ma"], breakout_pct=cfg["breakout_pct"],
+                    min_streak=cfg["min_streak"], j_threshold=cfg["j_threshold"],
+                    reduction_days=cfg["reduction_days"],
+                    unlock_days=cfg["unlock_days"], check_unlock=cfg["check_unlock"],
+                    max_3day_gain=cfg["max_3day_gain"], max_day_gain=cfg["max_day_gain"],
+                    include_hot_sectors=cfg["include_hot_sectors"], include_leaders=cfg["include_leaders"],
+                    include_ma=cfg["include_ma"], resonance_min=cfg["resonance_min"],
+                    check_reduction=cfg["check_reduction"], mainline_only=cfg["mainline_only"],
+                    progress=_scr_progress,
+                )
+                _bar.progress(100)
+                _label.caption("✅ 选股计算完成")
+                st.session_state["scr_results"] = res
+                st.session_state["scr_stats"] = stats
+                st.session_state["scr_cfg"] = cfg
+            except Exception as e:
+                _bar.empty()
+                _label.empty()
+                st.session_state["scr_results"] = []
+                st.session_state["scr_stats"] = {"error": str(e)[:200]}
 
     stats = st.session_state.get("scr_stats") or {}
     if stats.get("error"):
@@ -7421,15 +7496,14 @@ def _deepseek_mainline_note(snapshot_json):
         return ""
     try:
         import json as _json
-        import os as _os, sys as _sys
-        _scripts = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "scripts")
-        if _scripts not in _sys.path:
-            _sys.path.insert(0, _scripts)
-        import mainline_core as _mc
-        ok, text = _mc.deepseek_polish(
-            _json.loads(snapshot_json), DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL
+        facts = _json.loads(snapshot_json)
+        prompt = (
+            "你是A股超短线交易助手。仅根据下列已核实的真实事实，写一段不超过80字的中文盘面主线解读，"
+            "语言简洁、只陈述事实与条件，不预测涨跌、不推荐买卖、不新增任何数字或股票名称、不使用绝对化措辞。\n"
+            "事实：" + _json.dumps(facts, ensure_ascii=False)
         )
-        return text if ok else ""
+        text = _deepseek_chat(prompt, max_tokens=160, timeout=6)
+        return text.strip()[:200]
     except Exception:
         return ""
 

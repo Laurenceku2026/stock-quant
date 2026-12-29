@@ -16,6 +16,7 @@ import json
 import os
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
@@ -449,22 +450,36 @@ def deepseek_polish(data, api_key="", base_url="https://api.deepseek.com", model
         "语言简洁、只陈述事实与条件，不预测涨跌、不推荐买卖、不新增任何数字或股票名称、不使用绝对化措辞。\n"
         "事实：" + json.dumps(facts, ensure_ascii=False)
     )
-    try:
-        url = base_url.rstrip("/") + "/chat/completions"
-        payload = json.dumps({
-            "model": model, "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.2, "max_tokens": 160,
-        }).encode("utf-8")
-        req = urllib.request.Request(url, data=payload, headers={
-            "Content-Type": "application/json", "Authorization": f"Bearer {api_key}"
-        })
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            j = json.load(resp)
-        text = (j.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
-        return bool(text), text[:200]
-    except Exception as e:
-        print(f"[mainline] DeepSeek 润色跳过（降级为规则结论）: {str(e)[:100]}")
-        return False, ""
+    models = [model or "deepseek-chat"]
+    if models[0] != "deepseek-chat":
+        models.append("deepseek-chat")
+    url = base_url.rstrip("/") + "/chat/completions"
+    for m in models:
+        try:
+            payload = json.dumps({
+                "model": m, "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.2, "max_tokens": 160,
+            }).encode("utf-8")
+            req = urllib.request.Request(url, data=payload, headers={
+                "Content-Type": "application/json", "Authorization": f"Bearer {api_key}"
+            })
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                j = json.load(resp)
+            text = (j.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+            return bool(text), text[:200]
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="ignore")[:160]
+            except Exception:
+                pass
+            print(f"[mainline] DeepSeek 模型 {m} 失败 HTTP {e.code}: {body}")
+            if e.code in (400, 401, 403, 404):
+                continue
+        except Exception as e:
+            print(f"[mainline] DeepSeek 润色跳过（降级为规则结论）: {str(e)[:100]}")
+            break
+    return False, ""
 
 
 def build_wechat_block(data, include_leaders=True, include_news=True):

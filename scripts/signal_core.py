@@ -19,7 +19,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
 TUSHARE_API = "http://api.tushare.pro"
@@ -179,6 +179,7 @@ def build_candidate_pool(
     resonance_sectors=None,
     token=None,
     logger=None,
+    progress=None,
 ):
     """
     构建候选池：
@@ -201,8 +202,12 @@ def build_candidate_pool(
             logger=logger,
         )
 
+    if progress:
+        progress(5, f"正在读取近 {len(recent)} 个交易日的热点板块…")
     with ThreadPoolExecutor(max_workers=min(8, len(recent))) as ex:
         index_by_day = list(ex.map(_index_day, recent))
+    if progress:
+        progress(30, "热点板块已读取，正在获取成分股与并购题材…")
 
     for rows in index_by_day:
         clean = [
@@ -240,8 +245,12 @@ def build_candidate_pool(
         )
         return name, is_ma, limit, rows
 
+    total_jobs = max(1, len(member_jobs))
     with ThreadPoolExecutor(max_workers=8) as ex:
-        for name, is_ma, limit, rows in ex.map(_member_job, member_jobs):
+        futs = [ex.submit(_member_job, job) for job in member_jobs]
+        done = 0
+        for fut in as_completed(futs):
+            name, is_ma, limit, rows = fut.result()
             for r in rows[:limit]:
                 c = (r.get("con_code") or "").strip()
                 if not c.endswith((".SH", ".SZ", ".BJ")):
@@ -254,12 +263,17 @@ def build_candidate_pool(
                     e["hot_sectors"].add(name)
                 if is_ma:
                     e["is_ma"] = True
+            done += 1
+            if progress and (done % 5 == 0 or done == total_jobs):
+                progress(30 + int(done * 70 / total_jobs), f"正在拉取板块成分股 {done}/{total_jobs}…")
 
     log_fn(f"候选池共 {len(pool)} 只（热点成分/领涨股/并购题材）")
+    if progress:
+        progress(100, f"候选池构建完成：{len(pool)} 只")
     return pool
 
 
-def fetch_history(trade_days, pool, history_days=HISTORY_TRADING_DAYS, token=None, logger=None, max_workers=12):
+def fetch_history(trade_days, pool, history_days=HISTORY_TRADING_DAYS, token=None, logger=None, max_workers=12, progress=None):
     """按交易日并发拉全市场日线（带全局限速与会话缓存），只保留候选池股票"""
     days = trade_days[-history_days:]
     pool_keys = tuple(sorted(pool.keys()))
@@ -268,6 +282,8 @@ def fetch_history(trade_days, pool, history_days=HISTORY_TRADING_DAYS, token=Non
     )
     cached = _HISTORY_CACHE.get(cache_key)
     if cached and time.time() - cached[0] < HISTORY_CACHE_TTL:
+        if progress:
+            progress(100, "日线数据命中缓存，跳过拉取")
         return {c: list(cached[1].get(c, [])) for c in pool}
 
     hist = {c: [] for c in pool}
@@ -295,8 +311,11 @@ def fetch_history(trade_days, pool, history_days=HISTORY_TRADING_DAYS, token=Non
                             hist[c].append(bar)
                     except (TypeError, ValueError):
                         continue
-            if i % 50 == 0 or i == len(days):
-                log_fn(f"  日线进度 {i}/{len(days)} 交易日（并发{max_workers}）")
+            if i % 20 == 0 or i == len(days):
+                msg = f"正在拉取日线 {i}/{len(days)} 交易日（并发{max_workers}）"
+                log_fn(f"  {msg}")
+                if progress:
+                    progress(int(i * 100 / max(1, len(days))), msg)
 
     for c in hist:
         hist[c].sort(key=lambda b: b["date"])
