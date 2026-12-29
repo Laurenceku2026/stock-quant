@@ -107,7 +107,7 @@ def build_full_message(mainline, results=None, buy_date="", include_news=True):
     lines.append(f"### 🎯 6条件用户选股（信号日 {buy_date or mainline.get('date', '')}）")
     lines.append("")
     if results:
-        lines.append(f"共 {len(results)} 只同时满足：站上/面临突破年线 · 前3日热点或并购 · MACD红柱连续≥3日且整段逐日递增 · J<80 · 过去半年无减持且未来半年无解禁 · 前3日涨幅≤7%、当日涨幅≤3%")
+        lines.append(f"共 {len(results)} 只同时满足：站上/面临突破年线 · 前3日热点或并购 · MACD红柱连续≥3日且最近3日逐日递增 · J<80 · 过去半年无减持且未来半年无解禁 · 前3日涨幅≤7%、当日涨幅≤3%")
         lines.append("")
         for i, r in enumerate(results[:10], 1):
             lines.append(

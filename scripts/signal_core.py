@@ -5,7 +5,7 @@ A股热点龙头买点筛选核心（纯标准库，供 Streamlit App 与 GitHub
 6 条件：
   1. 面临突破 / 站上年线(MA250)
   2. 前 N 个交易日热点板块成分股/领涨股，或并购题材
-  3. MACD 红柱连续 >= min_streak 日且区间内逐日递增
+  3. MACD 红柱连续 >= min_streak 日且最近 3 日逐日递增（可选整段严格递增模式）
   4. KDJ 的 J < j_threshold
   5. 过去一段时间无减持公告，且未来 unlock_days 天内无解禁
   6. 前 3 个交易日累计涨幅 <= max_3day_gain，信号日涨幅 <= max_day_gain
@@ -474,8 +474,10 @@ def condition1_ma(bars, year_ma=YEAR_MA, half_ma=HALF_YEAR_MA, breakout_near_pct
     return condition1_ma_arr([b["close"] for b in bars], year_ma, half_ma, breakout_near_pct)
 
 
-def condition3_macd(closes, min_streak=MIN_MACD_STREAK):
-    """条件3：MACD 红柱连续 >= min_streak 日，且整个红柱区间每天严格变长。"""
+def condition3_macd(closes, min_streak=MIN_MACD_STREAK, strict_whole_streak=False):
+    """条件3：MACD 红柱连续 >= min_streak 日，且最近 3 日逐日变长。
+    strict_whole_streak=True 时要求整个红柱区间每天都比前一天长（极严格，容易选不出票）。
+    """
     hist = macd_hist_series(closes)
     if len(hist) < min_streak + 1:
         return False, 0
@@ -486,9 +488,11 @@ def condition3_macd(closes, min_streak=MIN_MACD_STREAK):
     if streak < min_streak:
         return False, 0
     red_hist = hist[start:]
-    if all(red_hist[i] > red_hist[i - 1] for i in range(1, len(red_hist))):
-        return True, streak
-    return False, 0
+    if strict_whole_streak:
+        ok = all(red_hist[i] > red_hist[i - 1] for i in range(1, len(red_hist)))
+    else:
+        ok = len(red_hist) >= 3 and red_hist[-1] > red_hist[-2] > red_hist[-3]
+    return ok, streak
 
 
 def condition6_momentum(closes, max_3day_gain=7.0, max_day_gain=3.0):
@@ -533,33 +537,45 @@ def screen(
     unlock_codes=None,
     max_3day_gain=7.0,
     max_day_gain=3.0,
+    macd_strict=False,
+    return_stats=False,
 ):
     results = []
+    funnel = {"日线不足": 0, "减持排除": 0, "解禁排除": 0, "年线淘汰": 0,
+              "MACD淘汰": 0, "KDJ淘汰": 0, "涨幅淘汰": 0, "通过": 0}
     if check_unlock and unlock_codes is None:
         dates = [bars[-1]["date"] for bars in hist.values() if bars]
         unlock_codes = get_unlock_codes(max(dates)) if dates else None
     if check_unlock and unlock_codes is None:
-        return results
+        return (results, funnel) if return_stats else results
     for code, bars in hist.items():
         if len(bars) < year_ma:
+            funnel["日线不足"] += 1
             continue
         if check_reduction and code in reduction_codes:
+            funnel["减持排除"] += 1
             continue
         if check_unlock and code in unlock_codes:
+            funnel["解禁排除"] += 1
             continue
         closes = [b["close"] for b in bars]
         ok1, ma_desc = condition1_ma(bars, year_ma, half_ma, breakout_near_pct)
         if not ok1:
+            funnel["年线淘汰"] += 1
             continue
-        ok3, streak = condition3_macd(closes, min_streak)
+        ok3, streak = condition3_macd(closes, min_streak, strict_whole_streak=macd_strict)
         if not ok3:
+            funnel["MACD淘汰"] += 1
             continue
         ok4, j_val = condition4_kdj(bars, j_threshold)
         if not ok4:
+            funnel["KDJ淘汰"] += 1
             continue
         ok6, gain_3d, gain_day = condition6_momentum(closes, max_3day_gain, max_day_gain)
         if not ok6:
+            funnel["涨幅淘汰"] += 1
             continue
+        funnel["通过"] += 1
         info = pool[code]
         source = []
         if info["hot_sectors"]:
@@ -581,7 +597,7 @@ def screen(
             "source": " · ".join(source),
         })
     results.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
-    return results
+    return (results, funnel) if return_stats else results
 
 
 def screen_compact(hist_compact, pool, reduction_codes, *,
@@ -690,7 +706,7 @@ def build_wechat_message(buy_date, results, max_items=10):
     lines = [
         f"### 🎯 {buy_date} 热点龙头买点提醒（{len(results)}只）",
         "",
-        "同时满足：站上/面临突破年线 · 前3日热点或并购题材 · MACD红柱连续≥3日且整段逐日递增 · J<80 · 过去半年无减持且未来半年无解禁 · 前3日涨幅≤7%、当日涨幅≤3%",
+        "同时满足：站上/面临突破年线 · 前3日热点或并购题材 · MACD红柱连续≥3日且最近3日逐日递增 · J<80 · 过去半年无减持且未来半年无解禁 · 前3日涨幅≤7%、当日涨幅≤3%",
         "",
     ]
     for i, r in enumerate(results[:max_items], 1):
