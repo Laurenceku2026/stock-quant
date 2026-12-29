@@ -258,7 +258,7 @@ def screen_global_market(market, *, hot_days=3, topn=15, max_members=30,
                          include_hot_sectors=True, include_leaders=True,
                          mainline_only=True, allowed_codes=None,
                          hot_members=None, max_candidates=90,
-                         strict_mode=False, min_score=5):
+                         strict_mode=False, min_score=5, macd_strict=False):
     """
     港美股 6 条件适配版选股：
       ① 年线/半年线（与 A 股同一公式）
@@ -311,6 +311,7 @@ def screen_global_market(market, *, hot_days=3, topn=15, max_members=30,
             highs, lows, closes, vols,
             min_streak=min_streak, j_threshold=j_threshold,
             max_3day_gain=max_3day_gain, max_day_gain=max_day_gain, year_ma=year_ma,
+            macd_strict=macd_strict,
         )
         if not sc:
             return None
@@ -332,8 +333,11 @@ def screen_global_market(market, *, hot_days=3, topn=15, max_members=30,
             "gain_3d": sc["gain_3d"], "gain_day": sc["gain_day"], "unlock_clear": None,
             "source": " · ".join(src),
             "pct": round(float(q.get("pct") or 0), 2),
-            "score": sc["score"], "grade": sc["grade"], "buy_type": sc["buy_type"],
+            "score": sc["score"], "quality_score": sc["score"],
+            "rating": sc["rating"], "grade": sc["grade"], "buy_type": sc["buy_type"],
             "stop_loss": sc["stop_loss"],
+            "is_leader": bool((hot_members or {}).get(code, {}).get("is_leader")),
+            "hot_sectors": bool((hot_members or {}).get(code)),
         }
 
     results = []
@@ -341,10 +345,7 @@ def screen_global_market(market, *, hot_days=3, topn=15, max_members=30,
         for r in ex.map(_check, ordered):
             if r:
                 results.append(r)
-    if strict_mode:
-        results.sort(key=lambda x: (x["macd_streak"], x["pct"]), reverse=True)
-    else:
-        results.sort(key=lambda x: (x["score"], -x["gain_day"]), reverse=True)
+    core.apply_rating(results, strict_mode=strict_mode)
     return results[:40], {
         "buy_date": bar_date(ordered),
         "pool": len(ordered), "reduction": 0, "futu_live": len(hot_members or {}),
@@ -508,6 +509,7 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
                 max_3day_gain=float(cfg.get("max_3day_gain", 7.0)),
                 max_day_gain=float(cfg.get("max_day_gain", 3.0)),
                 year_ma=year_ma,
+                macd_strict=bool(cfg.get("macd_strict", False)),
             )
             if not sc:
                 continue
@@ -516,14 +518,21 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
                     continue
             elif sc["score"] < int(cfg.get("min_score", 5)):
                 continue
-            candidates.append((sc["score"], sc["macd_streak"], code, hist[-1]["amount"]))
-        candidates.sort(reverse=True)
+            is_leader = bool(allowed and code in allowed)
+            candidates.append({
+                "code": code, "score": sc["score"], "quality_score": sc["score"],
+                "rating": sc["rating"], "macd_streak": sc["macd_streak"],
+                "gain_day": sc["gain_day"], "is_leader": is_leader,
+                "hot_sectors": bool(allowed and code in allowed),
+            })
+        core.apply_rating(candidates, strict_mode=bool(cfg.get("strict_mode", False)))
         signals_count += len(candidates)
         equity = cash + sum(pos["buy_price"] * pos["shares"] for pos in positions.values())
         risk_cap = equity * single_risk / 100.0 / max(stop_loss, 0.01)
         slots = min(max_new, max_positions - len(positions))
         bought = 0
-        for _score, _streak, code, _amt in candidates:
+        for cand in candidates:
+            code = cand["code"]
             if bought >= slots:
                 break
             if code in positions:
@@ -554,7 +563,8 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
             trade_log.append({
                 "方向": "买入", "日期": buy_day, "代码": code, "名称": positions[code]["name"],
                 "股数": shares, "价格": round(buy_px, 3),
-                "盈亏": 0, "盈亏%": 0, "原因": f"{market}主线6条件信号",
+                "盈亏": 0, "盈亏%": 0,
+                "原因": f"{market}主线{cand['rating']}级信号(潜力{cand['potential']:.0f})",
             })
             bought += 1
 

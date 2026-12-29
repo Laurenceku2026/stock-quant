@@ -598,13 +598,15 @@ def _screen_global_live(market, pool, quotes, params):
             max_3day_gain=float(params.get("max_3day_gain", 7.0)),
             max_day_gain=float(params.get("max_day_gain", 3.0)),
             year_ma=year_ma,
+            macd_strict=bool(params.get("macd_strict", False)),
         )
         if not sc:
             continue
+        # 盘中无量能项，满分 6 分，阈值按 6/8 同比折算
         if bool(params.get("strict_mode", False)):
             if not (sc["macd_ok"] and sc["j_ok"] and sc["gain_ok"]):
                 continue
-        elif sc["score"] < int(params.get("min_score", 5)):
+        elif sc["score"] < min(6, int(params.get("min_score", 5)) * 6.0 / 8.0):
             continue
         src = []
         if info.get("source") == "futu_live":
@@ -618,12 +620,12 @@ def _screen_global_live(market, pool, quotes, params):
             "close": q["close"], "ma_desc": ma_desc,
             "macd_streak": sc["macd_streak"], "j": float(sc["j"]), "source": " · ".join(src),
             "gain_3d": sc["gain_3d"], "gain_day": sc["gain_day"], "unlock_clear": None,
-            "score": sc["score"], "grade": sc["grade"], "buy_type": sc["buy_type"],
+            "score": sc["score"], "quality_score": sc["score"],
+            "rating": sc["rating"], "grade": sc["grade"], "buy_type": sc["buy_type"],
+            "is_leader": bool(info.get("is_leader")),
+            "hot_sectors": bool(info.get("hot_sectors") or info.get("source") == "futu_live"),
         })
-    if bool(params.get("strict_mode", False)):
-        out.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
-    else:
-        out.sort(key=lambda x: (x["score"], -x["gain_day"]), reverse=True)
+    core.apply_rating(out, strict_mode=bool(params.get("strict_mode", False)))
     return out
 
 
@@ -748,14 +750,16 @@ def screen_live_compact(daily, pool, reduction, quotes, params, today):
             max_3day_gain=float(params.get("max_3day_gain", 7.0)),
             max_day_gain=float(params.get("max_day_gain", 3.0)),
             year_ma=year_ma,
+            macd_strict=bool(params.get("macd_strict", False)),
         )
         if not sc:
             continue
-        # 盘中量能尚未收盘，不参与 8 分量能项；满分 6 分
+        # 盘中量能尚未收盘，不参与 8 分量能项；满分 6 分，故阈值按 6/8 同比折算
+        min_score_intraday = min(6, min_score * 6.0 / 8.0)
         if strict_mode:
             if not (sc["macd_ok"] and sc["j_ok"] and sc["gain_ok"]):
                 continue
-        elif sc["score"] < min_score:
+        elif sc["score"] < min_score_intraday:
             continue
         src = []
         if info.get("source") == "futu_live":
@@ -771,12 +775,12 @@ def screen_live_compact(daily, pool, reduction, quotes, params, today):
             "close": q["close"], "ma_desc": ma_desc,
             "macd_streak": sc["macd_streak"], "j": sc["j"], "source": " · ".join(src),
             "gain_3d": sc["gain_3d"], "gain_day": sc["gain_day"], "unlock_clear": True,
-            "score": sc["score"], "grade": sc["grade"], "buy_type": sc["buy_type"],
+            "score": sc["score"], "quality_score": sc["score"],
+            "rating": sc["rating"], "grade": sc["grade"], "buy_type": sc["buy_type"],
+            "is_leader": bool(info.get("is_leader")),
+            "hot_sectors": bool(info.get("hot_sectors") or info.get("source") == "futu_live"),
         })
-    if strict_mode:
-        out.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
-    else:
-        out.sort(key=lambda x: (x["score"], -x["gain_day"]), reverse=True)
+    core.apply_rating(out, strict_mode=strict_mode)
     return out
 
 

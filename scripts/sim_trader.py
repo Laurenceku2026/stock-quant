@@ -49,7 +49,7 @@ DEFAULT_SCREEN_PARAMS = {
     "check_reduction": True,
     "check_unlock": True, "unlock_days": 30,
     "max_3day_gain": 7.0, "max_day_gain": 3.0,
-    "strict_mode": False, "min_score": 5,
+    "strict_mode": False, "min_score": 5, "macd_strict": False,
 }
 
 
@@ -91,6 +91,7 @@ def pick_signals(hist, pool, reduction_codes, trade_date, screen_params=None, ma
             max_3day_gain=float(sp.get("max_3day_gain", 7.0)),
             max_day_gain=float(sp.get("max_day_gain", 3.0)),
             year_ma=year_ma,
+            macd_strict=bool(sp.get("macd_strict", False)),
         )
         if not sc:
             continue
@@ -108,7 +109,10 @@ def pick_signals(hist, pool, reduction_codes, trade_date, screen_params=None, ma
             "macd_streak": sc["macd_streak"],
             "j": sc["j"],
             "gain_3d": sc["gain_3d"], "gain_day": sc["gain_day"], "unlock_clear": True,
-            "score": sc["score"], "grade": sc["grade"], "buy_type": sc["buy_type"],
+            "score": sc["score"], "quality_score": sc["score"],
+            "rating": sc["rating"], "grade": sc["grade"], "buy_type": sc["buy_type"],
+            "is_leader": bool(info.get("is_leader")), "hot_sectors": info.get("hot_sectors"),
+            "is_ma": info.get("is_ma"),
             "source": " · ".join(
                 ([("热点:" + "/".join(sorted(info.get("hot_sectors") or set())[:2]))]
                  if info.get("hot_sectors") else [])
@@ -116,10 +120,7 @@ def pick_signals(hist, pool, reduction_codes, trade_date, screen_params=None, ma
                 + (["龙头股"] if info.get("is_leader") else [])
             ),
         })
-    if sp.get("strict_mode", False):
-        out.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
-    else:
-        out.sort(key=lambda x: (x["score"], -x["gain_day"]), reverse=True)
+    core.apply_rating(out, strict_mode=bool(sp.get("strict_mode", False)))
     return out[:max_items]
 
 
@@ -307,7 +308,10 @@ def run_simulation(
                 "代码": code, "名称": sig["name"], "股数": shares,
                 "买入价": round(buy_price, 2), "卖出价": "",
                 "盈亏": "", "盈亏%": "", "持有天数": "",
-                "原因": "买入:" + sig["source"],
+                "原因": "买入:" + sig["source"] + (
+                    f" · {sig.get('rating', '-')}级/潜力{float(sig.get('potential') or 0):.0f}"
+                    if sig.get("potential") is not None else ""
+                ),
             })
 
         equity = cash + sum(

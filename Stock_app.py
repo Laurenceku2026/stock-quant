@@ -6131,6 +6131,26 @@ def get_mainline_scope(market=None):
     return allowed, codes
 
 
+def _mainline_context(market=None):
+    """统一评级上下文：返回 (leader_map, mainline_codes, live_mainline)，供选股/推荐池/个股分析/实操信号共用"""
+    mk = market or current_market()
+    m = get_live_mainline(mk)
+    leader_map = {}
+    for x in (m.get("top10_leaders") or []):
+        c = _norm_code(x.get("code"))
+        if c:
+            leader_map[c] = x
+    _sectors, codes = get_mainline_scope(mk)
+    return leader_map, set(_norm_code(c) for c in (codes or [])), m
+
+
+def _apply_unified_rating(items, market=None, *, strict_mode=False):
+    """用 _load_signal_core 的统一评级函数，为列表注入 rating/potential 并从高到低排序"""
+    leader_map, mainline_codes, _m = _mainline_context(market)
+    core = _load_signal_core()
+    return core.apply_rating(items, leader_map, mainline_codes=mainline_codes, strict_mode=strict_mode)
+
+
 def _global_hot_members(market):
     """港美股实时热点板块成分与龙头映射 {code: {name, sector}}"""
     out = {}
@@ -6156,8 +6176,8 @@ def run_user_screener(
     breakout_pct=3.0,
     min_streak=3,
     j_threshold=80,
-    reduction_days=180,
-    unlock_days=180,
+    reduction_days=30,
+    unlock_days=30,
     check_unlock=True,
     max_3day_gain=7.0,
     max_day_gain=3.0,
@@ -6197,6 +6217,7 @@ def run_user_screener(
             include_hot_sectors=include_hot_sectors, include_leaders=include_leaders,
             mainline_only=mainline_only, allowed_codes=_codes, hot_members=hot_members,
             strict_mode=strict_mode, min_score=min_score,
+            macd_strict=macd_strict,
         )
         _report(100, f"{mk} 选股完成")
         return res
@@ -6444,8 +6465,10 @@ def render_short_term_rules_panel(results=None, rules=None, market=None):
                 lead = leaders.get(code)
                 row = {
                     "代码": code, "名称": x.get("name"),
+                    "选股评级": x.get("rating") or "-",
+                    "质量分": x.get("score") if x.get("score") is not None else "-",
                     "六维评分": lead.get("score") if lead else "未评分",
-                    "分级": lead.get("grade") if lead else "质量分候选",
+                    "六维分级": lead.get("grade") if lead else "未入10大龙头",
                     "换手%": lead.get("turnover") if lead else "-",
                     "买点条件": lead.get("buy_cond") if lead else (
                         f"主线内高开≥{r['buy_min_open_pct']:.0f}%、放量突破且不追高"
@@ -6571,7 +6594,8 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
 
     with st.expander(f"⚙️ 选股规则（主线硬门槛 + 质量打分 · {mk}，预设可改）", expanded=screen_expanded):
         st.caption("✅ 推荐口径：**硬门槛**（主线题材 + 站上/面临突破年线 + 排雷）必须过；"
-                   "**质量分 8 分**（MACD动能 / KDJ位置 / 不追高 / 量能承接）用于排序分级，≥7 分核心候选、5–6 分备选观察。")
+                   "**质量分 8 分**（MACD动能 / KDJ位置 / 不追高 / 量能承接）→ 评级 S=8 / A=7 / B=6 / C=5；"
+                   "统一潜力分（质量分60% + 六维身位25% + 主线归属15%）从高到低排序，与推荐池/模拟盘/回测/个股分析/实操信号完全同源。")
         strict_mode = st.checkbox("严格模式：朋友 6 条全部一票否决（指标互斥，极易空仓，仅作对照）",
                                   bool(d.get("strict_mode", False)), key=k("strict_mode"))
         min_score = st.slider("最低质量分（推荐 5；≥7 核心候选）", 4, 8, int(d.get("min_score", 5)),
@@ -6791,8 +6815,10 @@ def render_user_screener():
     if not st.session_state.get("scr_results") and not stats:
         return
 
-    results = st.session_state.get("scr_results") or []
     is_strict = bool((st.session_state.get("scr_cfg") or {}).get("strict_mode", False))
+    # 注入当日 10 大龙头六维身位，按统一潜力分从高到低排序（与推荐池/模拟盘/实操信号同源）
+    results = _apply_unified_rating(list(st.session_state.get("scr_results") or []), mk, strict_mode=is_strict)
+    st.session_state["scr_results"] = results
     if stats:
         st.caption(
             f"📅 信号交易日 {stats.get('buy_date','-')} | 候选池 {stats.get('pool',0)} 只"
@@ -6813,7 +6839,9 @@ def render_user_screener():
 
     df = pd.DataFrame([{
         "代码": r["code"], "名称": r["name"], f"收盘价({prof['currency']})": round(r["close"], 2),
-        **({"质量分": r.get("score", "-"), "分级": r.get("grade", "-"), "买点": r.get("buy_type", "-")} if not is_strict else {}),
+        **({"评级": r.get("rating", "-"), "潜力分": r.get("potential", "-"),
+            "质量分": r.get("score", "-"), "分级": r.get("grade", "-"),
+            "买点": r.get("buy_type", "-")} if not is_strict else {}),
         "均线信号": r["ma_desc"], "MACD红柱天数": r["macd_streak"],
         "KDJ J": round(r["j"], 1),
         "前3日涨幅%": round(r.get("gain_3d", 0), 2),
@@ -6824,8 +6852,9 @@ def render_user_screener():
     } for r in results])
     st.dataframe(df, use_container_width=True, hide_index=True)
     if not is_strict:
-        st.caption("⭐ 分级：≥7 分核心候选、5–6 分备选观察；止损参考取「跌破年线」与「买入价 -4%」的较高者。"
-                   "质量分越高代表动能、位置与量能共振越好，仍须结合盘口与情绪周期决策。")
+        st.caption("⭐ 评级：S=8分核心优选 / A=7分核心候选 / B=6分备选观察 / C=5分低配观察；"
+                   "按**统一潜力分**从高到低排序（质量分 60% + 六维龙头身位 25% + 主线归属 15%），"
+                   "止损参考取「跌破年线」与「买入价 -4%」的较高者。仍须结合富途盘口与情绪周期决策。")
 
     st.caption("➕ 关注写入推荐股票池（需登录）；每日定时由 ECS 准时推送十大财经新闻 + 市场主线 + 热点板块 + 10大龙头 + 选股结果")
     for i, r in enumerate(results[:10]):
@@ -6947,9 +6976,12 @@ def run_simulator(screen_kwargs, sim_kwargs):
             "j_threshold": float(screen_kwargs["j_threshold"]),
             "check_reduction": bool(screen_kwargs.get("check_reduction", True)),
             "check_unlock": bool(screen_kwargs.get("check_unlock", True)),
-            "unlock_days": int(screen_kwargs.get("unlock_days", 180)),
+            "unlock_days": int(screen_kwargs.get("unlock_days", 30)),
             "max_3day_gain": float(screen_kwargs.get("max_3day_gain", 7.0)),
             "max_day_gain": float(screen_kwargs.get("max_day_gain", 3.0)),
+            "strict_mode": bool(screen_kwargs.get("strict_mode", False)),
+            "min_score": int(screen_kwargs.get("min_score", 5)),
+            "macd_strict": bool(screen_kwargs.get("macd_strict", False)),
         },
     )
 
@@ -7406,7 +7438,8 @@ def build_test_push_message(news, results, buy_date="", params_desc="", mainline
         lines.append("")
         for i, r in enumerate(results[:10], 1):
             lines.append(
-                f"**{i}. {r['name']}（{r['code']}）** ¥{r['close']:.2f}\n"
+                f"**{i}. {r['name']}（{r['code']}）** ¥{r['close']:.2f}"
+                f"{('｜' + str(r.get('rating', '-')) + '级 ' + str(r.get('score')) + '分 潜力' + str(r.get('potential', '-'))) if r.get('score') is not None else ''}\n"
                 f"> {r['ma_desc']}｜MACD红柱连{r['macd_streak']}日递增｜J={r['j']:.1f}｜前3日{r.get('gain_3d', 0):+.2f}%｜当日{r.get('gain_day', 0):+.2f}%｜{r['source']}"
             )
             lines.append("")
@@ -8408,14 +8441,47 @@ def _norm_code(code):
 
 
 def build_recommended_candidates(m, scr_results, manual, rules, market=None):
-    """纯函数：汇总 10大龙头 + 用户选股 + 手动自选，按市场隔离、代码去重、主线优先"""
+    """纯函数：汇总 10大龙头 + 用户选股 + 手动自选，按市场隔离、代码去重，
+    统一按潜力分（质量分60% + 六维身位25% + 主线归属15%）从高到低排序"""
     mk = market or current_market()
     sent = m.get("sentiment") or {}
     leaders = m.get("top10_leaders") or []
     core_score = int(rules.get("leader_core_score", 9))
     sl_txt = f"-{float(rules.get('stop_loss_pct', 0.05)) * 100:.0f}%"
     is_a = mk == "A股"
+    leader_map = {}
+    for x in leaders:
+        c = _norm_code(x.get("code"))
+        if c:
+            leader_map[c] = x
+    _sectors, mainline_codes = get_mainline_scope(mk)
+    mainline_codes = set(_norm_code(c) for c in (mainline_codes or set()))
     candidates = {}
+
+    # 1) 用户选股：继承 8 分质量分 / 评级 / 买点 / 止损
+    for x in scr_results or []:
+        code = _norm_code(x.get("code"))
+        if not code:
+            continue
+        q = x.get("quality_score")
+        if q is None:
+            q = x.get("score")
+        candidates[code] = {
+            "stock_code": code, "stock_name": x.get("name") or code,
+            "score": q, "quality_score": q,
+            "grade": x.get("grade") or "质量分候选",
+            "rating": x.get("rating") or "-",
+            "action": "用户选股达标", "position": sent.get("single_cap", "-"),
+            "reason": f"{x.get('ma_desc', '')} · MACD红柱{x.get('macd_streak', '-')}日 · J={float(x.get('j') or 0):.1f}"
+                      + (f" · {x.get('tags')}" if x.get("tags") else ""),
+            "buy_cond": x.get("buy_type") or ("按短线买点触发后执行（高开/盘口/板块同步涨停）" if is_a
+                                              else "按短线买点触发后执行（高开/放量/均价线）"),
+            "stop_loss": str(x.get("stop_loss")) if x.get("stop_loss") not in (None, "") else sl_txt,
+            "source": "用户选股", "manual_id": None,
+            "is_leader": bool(x.get("is_leader")),
+            "hot_sectors": bool(x.get("hot_sectors")),
+        }
+    # 2) 10 大龙头：六维身位；若同时被用户选股命中则叠加质量分（双口径共振）
     for x in leaders:
         code = _norm_code(x.get("code"))
         if not code:
@@ -8423,31 +8489,30 @@ def build_recommended_candidates(m, scr_results, manual, rules, market=None):
         score = float(x.get("score") or 0)
         reason = (f"{x.get('sector') or '主线'} · {x.get('lbc', 0)}板 · 六维{score:.0f}/12 · 炸板{x.get('zbc', 0)}次"
                   if is_a else f"{x.get('sector') or '主线'} · 六维资金催化{score:.0f}/12 · {x.get('note') or ''}")
+        existing = candidates.get(code)
+        if existing:
+            existing["leader_score"] = score
+            existing["is_leader"] = True
+            existing["source"] = "10大龙头+用户选股"
+            existing["reason"] = f"六维{score:.0f}/12 · {reason} ｜ " + existing["reason"]
+            if x.get("buy_cond"):
+                existing["buy_cond"] = x.get("buy_cond")
+            if x.get("stop_loss"):
+                existing["stop_loss"] = x.get("stop_loss")
+            continue
         candidates[code] = {
             "stock_code": code, "stock_name": x.get("name") or code,
-            "score": score, "grade": x.get("grade") or ("核心" if score >= core_score else "备选"),
+            "score": None, "quality_score": None, "leader_score": score,
+            "grade": x.get("grade") or ("核心" if score >= core_score else "备选"),
             "action": "核心候选" if score >= core_score else "备选观察",
             "position": sent.get("single_cap", "-"),
             "reason": reason,
             "buy_cond": x.get("buy_cond") or ("主线内次日高开≥3%、放量且不封死" if is_a
                                               else "主线内次日高开≥3%、放量突破不追高"),
             "stop_loss": x.get("stop_loss") or sl_txt,
-            "source": "10大龙头", "manual_id": None,
+            "source": "10大龙头", "manual_id": None, "is_leader": True,
         }
-    for x in scr_results or []:
-        code = _norm_code(x.get("code"))
-        if not code or code in candidates:
-            continue
-        candidates[code] = {
-            "stock_code": code, "stock_name": x.get("name") or code,
-            "score": None, "grade": "6条件",
-            "action": "主线内候选", "position": sent.get("single_cap", "-"),
-            "reason": f"{x.get('ma_desc', '')} · MACD红柱{x.get('macd_streak', '-')}日 · J={float(x.get('j') or 0):.1f}",
-            "buy_cond": ("按短线买点触发后执行（高开/盘口/板块同步涨停）" if is_a
-                         else "按短线买点触发后执行（高开/放量/均价线）"),
-            "stop_loss": sl_txt,
-            "source": "用户选股", "manual_id": None,
-        }
+    # 3) 手动自选：保留用户关注，无质量分时用六维（若命中龙头）折算 rating
     for s in manual or []:
         code = _norm_code(s.get("stock_code"))
         if not code or mp.market_of_code(code) != mk:
@@ -8457,17 +8522,19 @@ def build_recommended_candidates(m, scr_results, manual, rules, market=None):
             continue
         candidates[code] = {
             "stock_code": code, "stock_name": s.get("stock_name") or code,
-            "score": None, "grade": "自选",
+            "score": None, "quality_score": None, "grade": "自选",
             "action": "手动观察", "position": "-",
             "reason": "手动自选（须自行确认是否属于当日主线）",
             "buy_cond": "需满足短线买点条件，退潮期不开新仓",
             "stop_loss": sl_txt,
             "source": "手动自选", "manual_id": s.get("id"),
         }
-    return sorted(
-        candidates.values(),
-        key=lambda x: (x["source"] != "10大龙头", -(x["score"] if x["score"] is not None else -1)),
-    )
+    core = _load_signal_core()
+    out = core.apply_rating(list(candidates.values()), leader_map, mainline_codes=mainline_codes)
+    for it in out:
+        if it["source"] == "手动自选":
+            it["action"] = "手动观察"
+    return out
 
 
 def render_recommended_pool():
@@ -8496,7 +8563,7 @@ def render_recommended_pool():
         f"🎯 {mk}主线内候选观察池｜{m.get('verdict') or '主线快照未就绪'} ｜ {sent.get('stage', '-')} · "
         f"仓位 **{sent.get('position_band', '-')}** · 单票上限 **{sent.get('single_cap', '-')}**"
     )
-    st.caption("来源：当日 10 大龙头（六维评分）+ 🎯 用户选股结果（6条件 + 只做主线龙头）+ 手动自选（你点「➕关注/添加」才有，未选则为空）；已移除系统固定预置与旧自动推荐。买点/卖点执行见「⚡ 实操信号」与「💼 实时模拟盘」。")
+    st.caption("来源：当日 10 大龙头（六维评分）+ 🎯 用户选股结果（主线硬门槛 + 8分质量分 → S/A/B/C评级）+ 手动自选（你点「➕关注/添加」才有，未选则为空）；统一按潜力分排序（质量分60% + 六维身位25% + 主线归属15%），已移除系统固定预置与旧自动推荐。买点/卖点执行见「⚡ 实操信号」与「💼 实时模拟盘」。")
     # 进入本 Tab 即可看到（默认折起），不放在页面最下方
     render_short_term_rules_panel(rules=rules, market=mk)
 
@@ -8527,26 +8594,32 @@ def render_recommended_pool():
                     st.error(formatted_code)
 
     scored_stocks = build_recommended_candidates(m, scr_results, manual, rules, market=mk)
-    st.caption(f"📌 当前候选 {len(scored_stocks)} 只（10大龙头 {len(leaders)} · 用户选股 {len(scr_results)} · 手动自选 {len(manual)}）")
-    
+    st.caption(f"📌 当前候选 {len(scored_stocks)} 只（10大龙头 {len(leaders)} · 用户选股 {len(scr_results)} · 手动自选 {len(manual)}）"
+               "｜已按**统一潜力分**从高到低排序：质量分60% + 六维身位25% + 主线归属15%")
     if not scored_stocks:
         st.info("主线快照与选股结果尚未就绪，可先在「🎯 用户选股」运行一次筛选，或手动添加自选股。")
         return
 
     for idx, stock in enumerate(scored_stocks):
         with st.container(border=True):
-            c1, c2, c3, c4, c5, c6 = st.columns([1.5, 1, 1.1, 2.4, 1.1, 0.8])
+            c1, c2, c3, c4, c5, c6 = st.columns([1.5, 1.15, 1.1, 2.4, 1.1, 0.8])
             with c1:
                 st.markdown(f"**{stock['stock_code']}**")
                 st.caption(stock["stock_name"])
             with c2:
-                if stock["score"] is not None:
-                    color = "#ff4b4b" if stock["grade"] == "核心" else "#ffaa00"
-                    st.markdown(f"<h3 style='color:{color}; margin:0;'>{stock['score']:.0f}</h3>", unsafe_allow_html=True)
-                    st.caption(f"{'六维打板' if mk == 'A股' else '六维资金催化'}/12 · {stock['grade']}")
-                else:
-                    st.markdown("**—**")
-                    st.caption(stock["grade"])
+                rating = stock.get("rating") or "-"
+                pot = float(stock.get("potential") or 0)
+                color = {"S": "#ff4b4b", "A": "#ff6b6b", "B": "#ffaa00", "C": "#ff8800"}.get(rating, "#888888")
+                st.markdown(
+                    f"<h3 style='color:{color}; margin:0;'>{rating} · {pot:.0f}</h3>",
+                    unsafe_allow_html=True,
+                )
+                parts = []
+                if stock.get("quality_score") is not None:
+                    parts.append(f"质量分 {float(stock['quality_score']):.0f}/8")
+                if stock.get("leader_score") is not None:
+                    parts.append(f"六维 {float(stock['leader_score']):.0f}/12")
+                st.caption(" · ".join(parts) if parts else stock["grade"])
             with c3:
                 st.markdown(f"**{stock['action']}**")
                 st.caption(f"单票上限: {stock['position']}")
@@ -8585,6 +8658,37 @@ def render_recommended_pool():
 
 # ==================== 模块3：个股分析 ====================
 
+def _calc_stock_rating(stock_code, market=None, scr_results=None):
+    """个股分析统一评级：优先复用用户选股结果，否则用近 420 自然日日线按同一 8 分口径现算"""
+    code = _norm_code(stock_code)
+    for r in (scr_results or []):
+        if _norm_code(r.get("code")) == code:
+            return dict(r)
+    try:
+        core = _load_signal_core()
+        df = get_cached_stock_data(stock_code, days=max(420, int(core.YEAR_MA) + 90))
+        if df is None or df.empty or len(df) < int(core.YEAR_MA):
+            return None
+        if "date" in df.columns:
+            df = df.sort_values("date")
+        highs = [float(x) for x in df["high"].tolist()]
+        lows = [float(x) for x in df["low"].tolist()]
+        closes = [float(x) for x in df["close"].tolist()]
+        vols = [float(x or 0) for x in df["volume"].tolist()] if "volume" in df.columns else None
+        sc = core.score_candidate_arr(highs, lows, closes, vols)
+        if not sc:
+            return None
+        return {
+            "code": code, "score": sc["score"], "quality_score": sc["score"],
+            "rating": sc["rating"], "grade": sc["grade"], "buy_type": sc["buy_type"],
+            "stop_loss": sc["stop_loss"], "tags": " / ".join(sc["tags"]),
+            "macd_streak": sc["macd_streak"], "j": sc["j"], "gain_3d": sc["gain_3d"],
+            "gain_day": sc["gain_day"], "vol_ratio": sc["vol_ratio"], "_origin": "日线现算",
+        }
+    except Exception:
+        return None
+
+
 def render_stock_analysis():
     """个股分析：当前市场主线龙头体检 + 短线买卖点核查（与主线/选股/实操信号/模拟盘同源）"""
     mk = render_market_selector("analysis", compact=True)
@@ -8592,7 +8696,7 @@ def render_stock_analysis():
     cur = prof["currency"]
     is_a = mk == "A股"
     st.markdown(f"### 🔍 个股分析（{mk}主线龙头体检 + 买卖点核查）")
-    st.caption(f"定位：先看 {mk}主线归属与六维分级，再核短线买点/卖点；日线技术指标仅作辅助，不再给独立技术评分与建议仓位。")
+    st.caption(f"定位：与「用户选股」同源的 S/A/B/C 评级 + 质量分 + 统一潜力分，再看 {mk}主线归属与六维分级，最后核短线买点/卖点；日线技术指标仅作辅助，不参与评级。")
     last_update = get_last_update_time("stock_analysis")
     st.caption(f"📅 最后更新: {last_update}")
 
@@ -8639,14 +8743,23 @@ def render_stock_analysis():
         with st.spinner("正在读取日线..."):
             df = get_cached_stock_data(stock_code, days=60)
 
-        m1, m2, m3, m4 = st.columns(4)
+        # 与用户选股/推荐池/模拟盘/回测同一套 8 分质量分 + 评级 + 统一潜力分
+        rating_info = _calc_stock_rating(stock_code, mk, st.session_state.get("scr_results"))
+        if rating_info:
+            rating_info = _apply_unified_rating([rating_info], mk)[0]
+
+        m1, m2, m3, m4, m5 = st.columns(5)
         with m1:
             st.metric("主线归属", f"{lead['grade']} {lead['score']:.0f}/12" if lead else "非当日10大龙头")
         with m2:
-            st.metric("情绪周期", stage or "-")
+            st.metric("选股评级", f"{rating_info.get('rating', '-')}级 · {rating_info.get('score', 0):.0f}分"
+                      if rating_info else "数据不足")
         with m3:
-            st.metric("单票上限", sent.get("single_cap") or "-")
+            st.metric("统一潜力分", f"{float(rating_info.get('potential') or 0):.0f}"
+                      if rating_info else "-")
         with m4:
+            st.metric("情绪周期", stage or "-")
+        with m5:
             st.metric("操作结论", "⛔ 退潮禁开新仓" if risk_off else ("🟡 待买点触发" if lead else "⚪ 仅复盘观察"))
 
         if lead:
@@ -8661,9 +8774,21 @@ def render_stock_analysis():
         else:
             st.warning(f"该股不在当日 {mk} 主线 10 大龙头内；按「只做主线龙头」规则不进入买点候选，以下仅作日线复盘观察。")
 
+        if rating_info:
+            st.info(
+                f"**选股口径（与用户选股/推荐池/模拟盘/回测一致）**：{rating_info.get('rating', '-')}级 · "
+                f"质量分 **{rating_info.get('score', 0)}/8** · 潜力分 **{rating_info.get('potential', '-')}** ｜ "
+                f"分级：{rating_info.get('grade', '-')} ｜ 买点：{rating_info.get('buy_type', '-')} ｜ "
+                f"止损参考：{rating_info.get('stop_loss', '-')} ｜ 标签：{rating_info.get('tags', '-')}"
+            )
+        else:
+            st.caption("选股评级：日线不足或数据不可用，暂无法按 8 分口径计算。")
+
         # 与选股/实操信号/实时模拟盘同一套短线买卖规则（进入即可见，默认折起）
         render_short_term_rules_panel(
-            results=[{"code": _norm_code(stock_code), "name": stock_name}],
+            results=[{"code": _norm_code(stock_code), "name": stock_name,
+                      "rating": rating_info.get("rating") if rating_info else None,
+                      "score": rating_info.get("score") if rating_info else None}],
             rules=rules, market=mk,
         )
 
@@ -9190,8 +9315,8 @@ def place_gm_order(stock_code: str, volume: int, price: float, side: str = "buy"
 
 # ==================== 模块5：实操信号 + 掘金下单 + 实操池管理 ====================
 
-def build_live_execution_signals(live_stocks, m, rules, market=None):
-    """纯函数：按当前市场的短线卖出规则为实盘持仓生成执行信号"""
+def build_live_execution_signals(live_stocks, m, rules, market=None, scr_results=None):
+    """纯函数：按当前市场的短线卖出规则为实盘持仓生成执行信号（带统一评级/质量分/潜力分）"""
     mk = market or current_market()
     is_a = mk == "A股"
     stop_loss_pct = float(rules.get("stop_loss_pct", 0.05)) * 100
@@ -9199,6 +9324,10 @@ def build_live_execution_signals(live_stocks, m, rules, market=None):
     ho1 = float(rules.get("sell_high_open_1_pct", 5.0))
     ho2 = float(rules.get("sell_high_open_2_pct", 2.0))
     leader_map = {_norm_code(x.get("code")): x for x in (m.get("top10_leaders") or [])}
+    if scr_results is None:
+        scr_results = st.session_state.get("scr_results") or []
+    scr_map = {_norm_code(x.get("code")): x for x in scr_results if x.get("code")}
+    core = _load_signal_core()
     signals = []
     for stock in live_stocks or []:
         code = stock["stock_code"]
@@ -9206,6 +9335,7 @@ def build_live_execution_signals(live_stocks, m, rules, market=None):
         cost = float(stock.get("avg_cost") or 0)
         pnl_pct = (cur - cost) / cost * 100 if cost > 0 and cur > 0 else 0.0
         leader = leader_map.get(_norm_code(code))
+        q_info = scr_map.get(_norm_code(code)) or {}
         if cost > 0 and cur > 0:
             if pnl_pct <= -stop_loss_pct:
                 action, color, detail = "🔴 硬止损", "#ff4b4b", f"跌破 -{stop_loss_pct:.1f}% 止损线，触线即走（单笔亏损≤总资金{rules.get('single_risk_pct', 3):.1f}%）"
@@ -9230,7 +9360,14 @@ def build_live_execution_signals(live_stocks, m, rules, market=None):
             "action": action, "color": color, "detail": detail,
             "pnl_pct": pnl_pct, "shares": int(stock.get("shares") or 0),
             "cur": cur, "leader": leader,
+            "code": _norm_code(code),
+            "quality_score": q_info.get("quality_score", q_info.get("score")),
+            "leader_score": leader.get("score") if leader else None,
+            "is_leader": bool(leader),
+            "scr_grade": q_info.get("grade"),
         })
+    if signals:
+        core.apply_rating(signals, leader_map, sort=False)
     return signals
 
 
@@ -9393,7 +9530,14 @@ def render_live_signals():
                 st.caption(sig["stock_name"])
             with c2:
                 lead = sig["leader"]
-                st.markdown(f"**{lead['grade']} {lead['score']:.0f}分**" if lead else "**非当日龙头**")
+                st.markdown(f"**{sig.get('rating', '-')}级 · 潜力{float(sig.get('potential') or 0):.0f}**")
+                parts = []
+                if sig.get("quality_score") is not None:
+                    parts.append(f"质量分{float(sig['quality_score']):.0f}/8")
+                if lead:
+                    parts.append(f"六维{lead['score']:.0f}/12 {lead.get('grade', '')}")
+                if parts:
+                    st.caption(" · ".join(parts))
                 st.caption(f"浮盈 {sig['pnl_pct']:+.1f}% · {sig['shares']}股")
             with c3:
                 st.markdown(f"<span style='color:{sig['color']};font-weight:700;'>{sig['action']}</span>", unsafe_allow_html=True)
@@ -9422,34 +9566,42 @@ def render_live_signals():
                 else:
                     st.caption("⚙️ 掘金未配置")
 
-    # ===== 主线龙头待买点触发（不直接给买入，须满足盘口/情绪条件） =====
+    # ===== 主线龙头 + 用户选股待买点触发（不直接给买入，须满足盘口/情绪条件） =====
     st.markdown("---")
-    st.markdown("**🎯 待买点触发（当日 10 大龙头）**")
+    st.markdown("**🎯 待买点触发（10大龙头 + 用户选股达标，按统一潜力分从高到低）**")
     if risk_off:
         st.warning("⛔ 当前退潮/避险档：按规则不开新仓，仅做观察。" if not is_a else "⛔ 当前退潮或昨涨停溢价转负：按规则不开新仓，仅做观察。")
-    leaders = (m.get("top10_leaders") or [])[:5]
-    if leaders:
-        for idx, lead in enumerate(leaders):
+    scr_results = [r for r in (st.session_state.get("scr_results") or [])
+                   if mp.market_of_code(r.get("code", "")) == mk]
+    pending = build_recommended_candidates(m, scr_results, [], rules, market=mk)[:8]
+    if pending:
+        for idx, it in enumerate(pending):
             with st.container(border=True):
-                c1, c2, c3, c4 = st.columns([1.5, 1.1, 1.1, 3.0])
+                c1, c2, c3, c4 = st.columns([1.5, 1.25, 1.1, 3.0])
                 with c1:
-                    st.markdown(f"**{lead['name']}（{lead['code']}）**")
-                    st.caption(f"{lead.get('sector', '-')}" + (f" · {lead.get('lbc', 0)}板" if is_a else f" · {lead.get('note') or ''}"))
+                    st.markdown(f"**{it.get('stock_name', '')}（{it.get('stock_code', '')}）**")
+                    st.caption(it.get("source", "-"))
                 with c2:
-                    st.markdown(f"**{lead.get('grade', '-')} {lead.get('score', 0):.0f}/12**")
+                    st.markdown(f"**{it.get('rating', '-')}级 · 潜力{float(it.get('potential') or 0):.0f}**")
+                    parts = []
+                    if it.get("quality_score") is not None:
+                        parts.append(f"质量分{float(it['quality_score']):.0f}/8")
+                    if it.get("leader_score") is not None:
+                        parts.append(f"六维{float(it['leader_score']):.0f}/12")
+                    st.caption(" · ".join(parts) if parts else "-")
                 with c3:
                     st.markdown("**⛔ 禁开新仓**" if risk_off else "**🟡 待买点**")
                 with c4:
-                    st.caption(f"买点：{lead.get('buy_cond', '-')}｜止损：{lead.get('stop_loss', '-')}")
+                    st.caption(f"{it.get('reason', '')} ｜ 买点：{it.get('buy_cond', '-')}｜止损：{it.get('stop_loss', '-')}")
     else:
-        st.info(f"{mk}主线快照未就绪；ECS 每 5 分钟刷新一次。")
+        st.info(f"{mk}主线快照未就绪，且暂无用户选股达标标的；ECS 每 5 分钟刷新一次。")
 
     st.markdown("---")
     st.markdown("### 📖 操作指引")
     st.markdown(f"""
     1. 在【我的{mk}实操池】添加已持有的股票与成本，用于真实持仓纪律管理
     2. 「持仓执行信号」按{mk}短线卖出规则给出动作（止损/止盈/高开分笔/均价线/{"次日不涨停/J高位回落" if is_a else "放量滞涨/J高位回落"}）
-    3. 当日 10 大龙头仅作「待买点触发」观察，须满足情绪档位、{"盘口与板块同步涨停" if is_a else "量能与板块共振"}，退潮期不开新仓
+    3. 「待买点触发」= 当日 10 大龙头 + 用户选股达标标的，按统一潜力分（质量分60% + 六维25% + 主线15%）从高到低；须满足情绪档位、{"盘口与板块同步涨停" if is_a else "量能与板块共振"}，退潮期不开新仓
     4. 模拟盘自动买卖与净值记录见「💼 实时模拟盘」；勾选「确认下单」后才可通过掘金真实卖出
 
     ⚠️ 投资有风险，信号仅为交易逻辑推演，不构成投资建议

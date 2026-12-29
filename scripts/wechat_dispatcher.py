@@ -107,12 +107,12 @@ def build_full_message(mainline, results=None, buy_date="", include_news=True):
     lines.append(f"### 🎯 主线龙头选股（信号日 {buy_date or mainline.get('date', '')}）")
     lines.append("")
     if results:
-        lines.append(f"共 {len(results)} 只通过硬门槛（主线热点/并购 + 年线位置 + 30天排雷）并按 8 分质量分排序，≥7分核心候选、5-6分备选")
+        lines.append(f"共 {len(results)} 只通过硬门槛（主线热点/并购 + 年线位置 + 30天排雷）并按统一潜力分从高到低排序，评级 S=8分/A=7分/B=6分/C=5分")
         lines.append("")
         for i, r in enumerate(results[:10], 1):
             lines.append(
                 f"**{i}. {r['name']}（{r['code']}）** ¥{r['close']:.2f}"
-                f"{('｜' + str(r.get('score')) + '分 ' + str(r.get('grade', ''))) if r.get('score') is not None else ''}\n"
+                f"{('｜' + str(r.get('rating', '-')) + '级 ' + str(r.get('score')) + '分 ' + str(r.get('grade', '')) + ' 潜力' + str(r.get('potential', '-'))) if r.get('score') is not None else ''}\n"
                 f"> {r['ma_desc']}｜MACD红柱连{r['macd_streak']}日｜J={r['j']:.1f}"
                 f"{('｜买点:' + str(r.get('buy_type'))) if r.get('buy_type') else ''}"
                 f"｜前3日{r.get('gain_3d', 0):+.2f}%｜当日{r.get('gain_day', 0):+.2f}%｜{r['source']}"

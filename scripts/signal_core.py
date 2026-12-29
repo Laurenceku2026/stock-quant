@@ -521,6 +521,101 @@ def condition4_kdj(bars, j_threshold=KDJ_J_THRESHOLD):
                               [b["close"] for b in bars], j_threshold)
 
 
+# ===== 统一评级与潜力分（用户选股 / 推荐池 / 模拟盘 / 回测 / 个股分析 / 实操信号共用） =====
+RATING_LEVELS = {
+    "S": {"min_score": 8, "label": "核心优选", "action": "重点盯盘/优先仓位", "color": "#ff4b4b"},
+    "A": {"min_score": 7, "label": "核心候选", "action": "按买点介入", "color": "#ff6b6b"},
+    "B": {"min_score": 6, "label": "备选观察", "action": "等待确认", "color": "#ffaa00"},
+    "C": {"min_score": 5, "label": "低配观察", "action": "仅作观察", "color": "#ff8800"},
+}
+
+
+def rating_of(score):
+    """8 分质量分 → S/A/B/C 评级"""
+    if score is None:
+        return "-"
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        return "-"
+    if s >= 8.0:
+        return "S"
+    if s >= 7.0:
+        return "A"
+    if s >= 6.0:
+        return "B"
+    if s >= 5.0:
+        return "C"
+    return "-"
+
+
+def quality_equiv(leader_score):
+    """六维分(0~12)折算到 8 分质量分标尺，让 10 大龙头与选股结果可同标尺比较"""
+    if leader_score is None:
+        return None
+    try:
+        return round(min(8.0, max(0.0, float(leader_score) / 12.0 * 10.0)), 2)
+    except (TypeError, ValueError):
+        return None
+
+
+def potential_score_of(quality=None, leader_score=None, is_leader=False, in_mainline=False):
+    """
+    统一潜力分（0~100，越高越有潜力）：
+      质量分 60% + 六维龙头身位 25% + 主线归属 15%
+    仅有六维分的 10 大龙头按 quality_equiv 折算，因此与选股结果同标尺可比。
+    """
+    q = quality
+    if q is None and leader_score is not None:
+        q = quality_equiv(leader_score)
+    try:
+        q = float(q or 0.0)
+        l = float(leader_score or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    mainline = 100.0 if is_leader else (60.0 if in_mainline else 0.0)
+    return round(min(100.0, q / 8.0 * 60.0 + l / 12.0 * 25.0 + mainline * 0.15), 1)
+
+
+def potential_sort_key(item, strict_mode=False):
+    """统一潜力排序键（越大越靠前）；严格模式沿用 MACD 红柱天数 + 收盘价"""
+    if strict_mode:
+        return (float(item.get("macd_streak") or 0), float(item.get("close") or 0))
+    return (
+        float(item.get("potential") or 0.0),
+        float(item.get("quality_score") if item.get("quality_score") is not None else (item.get("score") or 0) or 0.0),
+        -float(item.get("gain_day") or 0.0),
+    )
+
+
+def apply_rating(items, leader_map=None, *, mainline_codes=None, strict_mode=False, sort=True):
+    """为任意候选列表补齐 rating / potential / leader_score，并按统一潜力分从高到低排序"""
+    leader_map = leader_map or {}
+    mainline_codes = set(mainline_codes or [])
+    for it in items:
+        code = str(it.get("code") or it.get("stock_code") or "")
+        lead = leader_map.get(code) or {}
+        if it.get("leader_score") is None and lead.get("score") is not None:
+            it["leader_score"] = float(lead["score"])
+        ls = it.get("leader_score")
+        q = it.get("quality_score")
+        # 筛选结果中的 score 即 8 分质量分；10 大龙头传入的 score 是六维分，故不在此混用
+        if q is None and it.get("score") is not None and ls is None:
+            q = it["score"]
+        it["quality_score"] = None if q is None else float(q)
+        is_leader = bool(it.get("is_leader") or lead or (ls is not None and float(ls) >= 9))
+        src_txt = str(it.get("source") or "")
+        in_mainline = bool(
+            is_leader or code in mainline_codes or it.get("is_ma") or it.get("hot_sectors")
+            or ("热点:" in src_txt) or ("并购题材" in src_txt)
+        )
+        it["rating"] = rating_of(it["quality_score"] if it["quality_score"] is not None else quality_equiv(ls))
+        it["potential"] = potential_score_of(it["quality_score"], ls, is_leader, in_mainline)
+    if sort:
+        items.sort(key=lambda x: potential_sort_key(x, strict_mode), reverse=True)
+    return items
+
+
 def score_candidate_arr(highs, lows, closes, vols=None, *,
                         min_streak=MIN_MACD_STREAK, j_threshold=KDJ_J_THRESHOLD,
                         max_3day_gain=7.0, max_day_gain=3.0, year_ma=YEAR_MA,
@@ -583,7 +678,7 @@ def score_candidate_arr(highs, lows, closes, vols=None, *,
     ma_y = sum(closes[-year_ma:]) / year_ma if len(closes) >= year_ma else closes[-1]
     stop_loss = round(max(ma_y, closes[-1] * 0.96), 2)
     return {
-        "score": score, "grade": grade, "tags": tags, "buy_type": buy_type,
+        "score": score, "rating": rating_of(score), "grade": grade, "tags": tags, "buy_type": buy_type,
         "stop_loss": stop_loss, "vol_ratio": vol_ratio,
         "macd_ok": ok3, "macd_streak": streak, "j": j_val, "j_ok": j_val < j_threshold,
         "gain_3d": gain_3d, "gain_day": gain_day, "gain_ok": ok6,
@@ -610,7 +705,7 @@ def screen(
     j_threshold=KDJ_J_THRESHOLD,
     check_reduction=True,
     check_unlock=True,
-    unlock_days=180,
+    unlock_days=30,
     unlock_codes=None,
     max_3day_gain=7.0,
     max_day_gain=3.0,
@@ -694,14 +789,15 @@ def screen(
             "gain_day": sc["gain_day"],
             "unlock_clear": True,
             "source": " · ".join(source),
-            "score": sc["score"], "grade": sc["grade"], "buy_type": sc["buy_type"],
+            "score": sc["score"], "quality_score": sc["score"],
+            "rating": sc["rating"], "grade": sc["grade"], "buy_type": sc["buy_type"],
             "stop_loss": sc["stop_loss"], "tags": " / ".join(sc["tags"]),
             "vol_ratio": sc["vol_ratio"],
+            "is_leader": bool(info.get("is_leader")),
+            "hot_sectors": bool(info.get("hot_sectors")),
+            "is_ma": bool(info.get("is_ma")),
         })
-    if strict_mode:
-        results.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
-    else:
-        results.sort(key=lambda x: (x["score"], -x["gain_day"]), reverse=True)
+    apply_rating(results, strict_mode=strict_mode)
     return (results, funnel) if return_stats else results
 
 
@@ -709,7 +805,7 @@ def screen_compact(hist_compact, pool, reduction_codes, *,
                    year_ma=YEAR_MA, half_ma=HALF_YEAR_MA,
                    breakout_near_pct=BREAKOUT_NEAR_PCT,
                    min_streak=MIN_MACD_STREAK, j_threshold=KDJ_J_THRESHOLD,
-                   check_reduction=True, check_unlock=True, unlock_days=180,
+                   check_reduction=True, check_unlock=True, unlock_days=30,
                    unlock_codes=None, max_3day_gain=7.0, max_day_gain=3.0,
                    strict_mode=False, min_score=5):
     """
@@ -766,14 +862,15 @@ def screen_compact(hist_compact, pool, reduction_codes, *,
             "close": closes[-1], "ma_desc": ma_desc,
             "macd_streak": sc["macd_streak"], "j": sc["j"], "source": " · ".join(source),
             "gain_3d": sc["gain_3d"], "gain_day": sc["gain_day"], "unlock_clear": True,
-            "score": sc["score"], "grade": sc["grade"], "buy_type": sc["buy_type"],
+            "score": sc["score"], "quality_score": sc["score"],
+            "rating": sc["rating"], "grade": sc["grade"], "buy_type": sc["buy_type"],
             "stop_loss": sc["stop_loss"], "tags": " / ".join(sc["tags"]),
             "vol_ratio": sc["vol_ratio"],
+            "is_leader": bool(info.get("is_leader")),
+            "hot_sectors": bool(info.get("hot_sectors")),
+            "is_ma": bool(info.get("is_ma")),
         })
-    if strict_mode:
-        results.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
-    else:
-        results.sort(key=lambda x: (x["score"], -x["gain_day"]), reverse=True)
+    apply_rating(results, strict_mode=strict_mode)
     return results
 
 
