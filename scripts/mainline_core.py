@@ -537,6 +537,24 @@ def build_wechat_block(data, include_leaders=True, include_news=True):
     return "\n".join(lines)
 
 
+def analyze_market(market, hot_sectors=None):
+    """
+    港美股主线四层共振（与 A 股 analyze() 输出结构兼容，口径独立）
+    hot_sectors 可传 ECS 富途按市场写入的实时热点板块快照
+    """
+    import market_data as md
+    norm_hot = []
+    for s in (hot_sectors or []):
+        norm_hot.append({
+            "sector_name": s.get("sector_name") or s.get("name") or "",
+            "kind": s.get("kind") or "板块",
+            "pct_change": s.get("pct_change") or s.get("pct") or 0,
+            "turnover": s.get("turnover") or s.get("amount") or 0,
+            "leader_name": s.get("leader_name") or "",
+        })
+    return md.analyze_market(market, hot_sectors=norm_hot)
+
+
 if __name__ == "__main__":
     d = analyze()
     print(json.dumps({

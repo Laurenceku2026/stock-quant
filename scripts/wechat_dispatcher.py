@@ -48,22 +48,25 @@ def sb_request(method, path, data=None, prefer=None, timeout=20):
         return None
 
 
-def load_mainline():
-    """读取 ECS 写入的最新主线快照；不存在时返回 None"""
-    row = sb_request("GET", "live_mainline?select=*&id=eq.1&limit=1")
+def load_mainline(market="A股"):
+    """读取指定市场的最新主线快照；不存在时返回 None（id 1=A股 / 2=港股 / 3=美股）"""
+    import market_profile as mp
+    mid = mp.mainline_id(market)
+    row = sb_request("GET", f"live_mainline?select=*&id=eq.{mid}&limit=1")
     if isinstance(row, list) and row:
         return row[0]
     return None
 
 
-def save_mainline(data):
-    """ECS 写入主线快照（单行 upsert）"""
+def save_mainline(data, market="A股"):
+    """ECS 写入指定市场主线快照（按 id upsert，零表结构变更）"""
+    import market_profile as mp
     # 注意：live_mainline 表无 date 列，日期由 updated_at 表示，避免 PostgREST PGRST204
     slim = {k: data.get(k) for k in (
         "verdict", "sentiment", "mainline", "hot_sectors",
         "top10_leaders", "amount_top10", "pct_top10", "news", "zt_map", "updated_at"
     )}
-    slim["id"] = 1
+    slim["id"] = mp.mainline_id(market)
     return sb_request("POST", "live_mainline?on_conflict=id", [slim],
                       prefer="resolution=merge-duplicates,return=minimal")
 

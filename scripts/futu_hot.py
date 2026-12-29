@@ -42,19 +42,23 @@ def is_pseudo_plate(name):
 
 
 def to_futu(code):
-    """600519.SH -> SH.600519；SH.LIST0301 原样返回"""
-    s = str(code or "")
+    """600519.SH -> SH.600519；00700.HK -> HK.00700；AAPL.US -> US.AAPL；SH.LIST0301 原样"""
+    s = str(code or "").strip().upper()
     if "." in s:
         left, right = s.split(".", 1)
-        if left in ("SH", "SZ", "BJ"):
+        if left in ("SH", "SZ", "BJ", "HK", "US"):
             return s
-        return f"{right}.{left}"
+        if right in ("SH", "SZ", "BJ", "HK", "US"):
+            return f"{right}.{left}"
+        return s
     return s
 
 
 def to_tushare(code):
-    """SH.600519 -> 600519.SH；SH.LIST0301 -> LIST0301.SH"""
+    """SH.600519 -> 600519.SH；HK.00700 -> 00700.HK；US.AAPL -> AAPL.US"""
     ex, num = str(code or "").split(".", 1)
+    if ex == "HK":
+        return f"{num.zfill(5)}.HK"
     return f"{num}.{ex}"
 
 
@@ -241,8 +245,8 @@ class FutuQuoteClient:
         return out
 
 
-def load_plate_list(client, cache_path, max_age=86400):
-    """富途全市场概念+行业板块清单（本地缓存 1 天），返回 [{code, name, kind}]"""
+def load_plate_list(client, cache_path, max_age=86400, market="SH"):
+    """富途指定市场（SH/HK/US）概念+行业板块清单（本地缓存 1 天），返回 [{code, name, kind}]"""
     if os.path.exists(cache_path) and time.time() - os.path.getmtime(cache_path) < max_age:
         try:
             with open(cache_path, "r", encoding="utf-8") as f:
@@ -253,10 +257,14 @@ def load_plate_list(client, cache_path, max_age=86400):
             pass
     from futu import Market, Plate, RET_OK
     ctx = client.ensure()
+    mkt = getattr(Market, market, Market.SH)
     plates = []
     seen = set()
     for kind, pcls in (("概念", Plate.CONCEPT), ("行业", Plate.INDUSTRY)):
-        ret, df = ctx.get_plate_list(Market.SH, pcls)
+        try:
+            ret, df = ctx.get_plate_list(mkt, pcls)
+        except Exception:
+            continue
         if ret != RET_OK or df is None:
             continue
         for r in _records(df):
@@ -268,7 +276,7 @@ def load_plate_list(client, cache_path, max_age=86400):
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     tmp = cache_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"updated": time.time(), "plates": plates}, f, ensure_ascii=False)
+        json.dump({"updated": time.time(), "market": market, "plates": plates}, f, ensure_ascii=False)
     os.replace(tmp, cache_path)
     return plates
 
@@ -333,7 +341,7 @@ def load_plate_members(client, cache_dir, plate_code, max_age=86400):
     members = {}
     for r in _records(df):
         code = str(r.get("code") or "")
-        if code.startswith(("SH.", "SZ.", "BJ.")):
+        if code.startswith(("SH.", "SZ.", "BJ.", "HK.", "US.")):
             members[code] = str(r.get("stock_name") or "")
     os.makedirs(cache_dir, exist_ok=True)
     tmp = path + ".tmp"
