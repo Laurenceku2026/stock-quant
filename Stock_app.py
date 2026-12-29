@@ -7342,10 +7342,10 @@ def _render_profile_bar(market):
         else:
             base = market_strategy_defaults(market)
             existing = dict(saved or {})
-            if existing.get("market") not in (None, market):
-                existing = {}
-            new = {**base, **{k: v for k, v in existing.items() if k in base}}
-            new.update(opt)
+            # 优化方案 = 系统预设 + 4 组优化参数（与优化器验证口径完全一致，不沿用旧的自定义策略项）
+            new = {**base, **opt}
+            if existing.get("start_cash") is not None:
+                new["start_cash"] = float(existing["start_cash"])
             new.update({
                 "market": market,
                 "_profile_source": "optimized",
