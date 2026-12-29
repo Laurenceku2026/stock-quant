@@ -21,7 +21,8 @@ REMOTE_DIR = "/opt/ashare-live-sim"
 VENV_PY = "/opt/hsi-options-dashboard/.venv/bin/python"
 FILES = ["signal_core.py", "futu_hot.py", "sim_trader.py", "live_sim_engine.py",
          "mainline_core.py", "wechat_dispatcher.py", "live_mainline_schema.sql",
-         "daily_signal.py", "market_profile.py", "market_data.py"]
+         "daily_signal.py", "market_profile.py", "market_data.py",
+         "param_optimizer.py", "preset_store.py", "rolling_optimizer.py"]
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -121,9 +122,45 @@ WantedBy=multi-user.target
     with sftp.open("/etc/systemd/system/ashare-live-sim.service", "w") as f:
         f.write(unit)
 
+    # 月度评估 / 季度评审：每月第一个周六 09:00（ECS 已为 Asia/Shanghai）
+    optimizer_unit = f"""[Unit]
+Description=A-Share Rolling Preset Optimizer (Monthly Eval / Quarterly Review)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory={REMOTE_DIR}
+EnvironmentFile={REMOTE_DIR}/.env
+Environment=HOME=/root
+ExecStart={VENV_PY} {REMOTE_DIR}/rolling_optimizer.py
+TimeoutStartSec=1800
+StandardOutput=journal
+StandardError=journal
+"""
+    optimizer_timer = f"""[Unit]
+Description=Monthly A-Share Preset Evaluation Timer
+
+[Timer]
+OnCalendar=Sat *-*-01..07 09:00:00
+Persistent=true
+AccuracySec=1min
+Unit=ashare-preset-optimizer.service
+
+[Install]
+WantedBy=timers.target
+"""
+    with sftp.open("/etc/systemd/system/ashare-preset-optimizer.service", "w") as f:
+        f.write(optimizer_unit)
+    with sftp.open("/etc/systemd/system/ashare-preset-optimizer.timer", "w") as f:
+        f.write(optimizer_timer)
+
     out, err = run(
         "systemctl daemon-reload && systemctl enable ashare-live-sim && "
-        "systemctl restart ashare-live-sim && sleep 3 && systemctl --no-pager status ashare-live-sim | head -12"
+        "systemctl enable --now ashare-preset-optimizer.timer && "
+        "systemctl restart ashare-live-sim && sleep 3 && "
+        "systemctl --no-pager status ashare-live-sim | head -12 && "
+        "systemctl list-timers ashare-preset-optimizer.timer --no-pager"
     )
     print("\n=== 服务状态 ===")
     print(out or err)

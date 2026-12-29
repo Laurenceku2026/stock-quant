@@ -42,6 +42,7 @@ import mainline_core as mc
 import wechat_dispatcher as wd
 import market_profile as mp
 import market_data as mdata
+import preset_store as preset_store
 
 BEIJING_TZ = timezone(timedelta(hours=8))
 CACHE_DIR = os.environ.get("SIM_CACHE_DIR", "/opt/ashare-live-sim/cache")
@@ -1341,6 +1342,7 @@ def main():
     last_hot_ts = {mk: 0 for mk in MARKETS}
     last_mainline_ts = {mk: 0 for mk in MARKETS}
     last_push_slot = None
+    last_preset_refresh = 0.0
     last_hot_by_market = {
         mk: (load_cache("live_hot_snapshot.json") if mk == "A股" else load_cache(f"live_hot_snapshot_{mk}.json")) or []
         for mk in MARKETS
@@ -1352,6 +1354,19 @@ def main():
         try:
             now = datetime.now(BEIJING_TZ)
             today = now.strftime("%Y%m%d")
+
+            # 系统预设每 5 分钟刷新一次：季度评审升级后，基线账户在下一轮扫描自动跟随
+            if time.time() - last_preset_refresh >= 300:
+                try:
+                    preset_store.clear_cache()
+                    _preset = preset_store.load_current_preset(SUPABASE_URL, SUPABASE_KEY)
+                    if _preset.get("version") != globals().get("_active_preset_version"):
+                        globals()["_active_preset_version"] = _preset.get("version")
+                        log(f"系统预设已刷新：{_preset.get('version')}（{_preset.get('generated_at')}）")
+                    last_preset_refresh = time.time()
+                except Exception as e:
+                    last_preset_refresh = time.time()
+                    log(f"⚠️ 系统预设刷新失败，沿用上次配置: {str(e)[:120]}")
 
             # 微信准时推送：覆盖 08:30~18:00 共 9 个时段，靠 wechat_push_log 防重复
             last_push_slot = wd.tick(last_push_slot)
@@ -1440,6 +1455,10 @@ def main():
                 mk = str(p.get("market", "A股"))
                 if mk not in MARKETS or not is_trading_now(mk):
                     continue
+                # 基线账户自动跟随当前系统预设；个人 optimized/custom 方案保持不变
+                p = preset_store.resolve_strategy_params(
+                    p, mk, SUPABASE_URL, SUPABASE_KEY, base=preset_store.BASELINE_PARAMS,
+                )
                 # 资金异常熔断：现金超过起始资金 5 倍视为账本异常，暂停自动交易等待人工核查
                 acc_cash = float(acc.get("cash") or acc.get("start_cash") or 50000)
                 acc_start = float(acc.get("start_cash") or 50000)

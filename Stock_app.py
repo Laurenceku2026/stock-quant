@@ -76,6 +76,7 @@ if _SCRIPTS_DIR not in _sys.path:
     _sys.path.insert(0, _SCRIPTS_DIR)
 import market_profile as mp
 import market_data as mdata
+import preset_store as preset_store
 
 # ==================== 时区配置 ====================
 from datetime import timezone
@@ -6738,6 +6739,14 @@ def market_strategy_defaults(market="A股"):
         d["include_ma"] = False
         d["no_chase_zt"] = False
         d["risk_off"] = True
+    else:
+        # A股系统预设由后台月度评估/季度评审版本化更新；云端不可用时回退代码内置 baseline-v1
+        _preset = preset_store.load_current_preset(SUPABASE_URL, SUPABASE_SECRET_KEY)
+        for _k, _v in (_preset.get("params") or {}).items():
+            if _k in d and _k not in ("start_cash", "sim_days"):
+                d[_k] = _v
+        d["_preset_version"] = _preset.get("version", "baseline-v1")
+        d["_preset_updated_at"] = _preset.get("generated_at", "")
     return d
 
 
@@ -6900,9 +6909,11 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
         "buy_on": buy_on, "slippage_pct": slippage_pct,
         "commission_rate": commission_rate, "min_commission": float(prof["min_commission"]),
         "stamp_tax_rate": stamp_tax_rate, "t_plus_1": t_plus_1,
-        "_rule_version": 3,
+        "_rule_version": int(d.get("_rule_version", 4)),
         "_profile_source": d.get("_profile_source", ""),
         "_profile_applied_at": d.get("_profile_applied_at", ""),
+        "_preset_version": d.get("_preset_version", ""),
+        "_preset_updated_at": d.get("_preset_updated_at", ""),
     }
     st.session_state[f"{prefix}_cfg"] = cfg
     return cfg
@@ -7217,6 +7228,11 @@ def _sim_params_defaults(user_id, market="A股"):
                 p["strict_mode"] = True
                 p["unlock_days"] = 30
                 p["_rule_version"] = 3
+            # 基线账户自动跟随当前系统预设；个人 optimized/custom 方案不动
+            p = preset_store.resolve_strategy_params(
+                p, market, SUPABASE_URL, SUPABASE_SECRET_KEY,
+                base=market_strategy_defaults(market),
+            )
             return p
     except Exception:
         pass
@@ -7317,16 +7333,47 @@ def _render_profile_bar(market):
     opt = {k: v for k, v in (report.get("optimized_params") or {}).items() if k in _OPTIMIZED_FIELDS}
     saved = _user_strategy_profile(user_id, market) if user_id else {}
     is_opt = saved.get("_profile_source") == "optimized"
+    is_custom = saved.get("_profile_source") == "custom"
     applied_at = str(saved.get("_profile_applied_at") or "")
     accepted = str(report.get("recommendation") or "") == "apply"
+    preset = preset_store.load_current_preset(SUPABASE_URL, SUPABASE_SECRET_KEY) if market == "A股" else {}
+    preset_ver = str(preset.get("version") or "baseline-v1")
+    if market == "A股":
+        _prev_preset_ver = st.session_state.get("_active_preset_version")
+        if _prev_preset_ver and _prev_preset_ver != preset_ver:
+            # 已有会话在下一次交互时自动重建参数控件，个人 optimized/custom 方案仍从各自存档读取
+            st.session_state["_active_preset_version"] = preset_ver
+            _bump_cfg_version(market)
+            st.rerun()
+        else:
+            st.session_state["_active_preset_version"] = preset_ver
 
     with st.container(border=True):
         st.markdown(f"**🧪 策略方案 · {market}（按市场分开保存，个人独立，不影响其他用户）**")
         base_desc = ("严格 6 条 AND + 解禁 30 天" if market == "A股" else "严格 6 条 AND + 港美股费率/无涨跌停口径")
         if is_opt:
-            st.success(f"当前：**已应用 {market} 优化参数**（{applied_at}）")
+            st.success(f"当前：**已应用 {market} 个人优化参数**（{applied_at}）")
+        elif is_custom:
+            st.info(f"当前：**{market} 个人自定义参数**（不随系统预设自动更新）")
         else:
-            st.caption(f"当前：**{market} 系统预设** —— {base_desc}（未应用优化参数）")
+            st.caption(f"当前：**{market} 系统预设 {preset_ver}** —— {base_desc}"
+                       f"（后台月度评估、季度达标升级；历史版本已保留）")
+        if market == "A股" and preset.get("history"):
+            with st.expander("🗂️ 系统预设版本记录", expanded=False):
+                _hist_rows = []
+                for _h in list(preset.get("history") or [])[-12:]:
+                    _opt = _h.get("params") or {}
+                    _hist_rows.append({
+                        "版本": _h.get("version", ""),
+                        "生成时间": str(_h.get("generated_at") or "")[:16].replace("T", " "),
+                        "上一版": _h.get("previous_version", ""),
+                        "J上限": _opt.get("j_threshold", ""),
+                        "高开卖①/②": f"{_opt.get('sell_high_open_1_pct', '')}/{_opt.get('sell_high_open_2_pct', '')}",
+                        "突破%": _opt.get("breakout_pct", ""),
+                        "3日/当日涨幅": f"{_opt.get('max_3day_gain', '')}/{_opt.get('max_day_gain', '')}",
+                        "变更原因": _h.get("change_reason", ""),
+                    })
+                st.dataframe(pd.DataFrame(_hist_rows), use_container_width=True, hide_index=True)
 
         if not report or not opt:
             _fn = _os.path.basename(OPTIMIZER_REPORT_PATHS.get(market, OPTIMIZER_REPORT_PATH))
@@ -7439,9 +7486,14 @@ def _sim_sb_upsert(table, data, on_conflict):
 
 def _sim_save_account(user_id, start_cash, params, enabled):
     market = str((params or {}).get("market", "A股"))
+    payload = dict(params or {})
+    if not payload.get("_profile_source"):
+        # 新保存的参数若与当前系统预设一致，标记 baseline，之后可自动跟随版本升级；否则视为个人自定义
+        _preset = preset_store.load_current_preset(SUPABASE_URL, SUPABASE_SECRET_KEY)
+        payload["_profile_source"] = "baseline" if preset_store.is_baselike(payload, _preset) else "custom"
     return _sim_sb_upsert("sim_accounts", {
         "user_id": _sim_uid(user_id, market), "start_cash": float(start_cash),
-        "enabled": bool(enabled), "params": params,
+        "enabled": bool(enabled), "params": payload,
         "updated_at": datetime.now().isoformat(),
     }, "user_id")
 
