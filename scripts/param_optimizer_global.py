@@ -134,6 +134,18 @@ def futu_kline(code, market, days=HIST_DAYS):
         return []
 
 
+def close_futu():
+    """释放富途连接，避免 oneshot 服务计算完成后仍被后台线程拖住。"""
+    global _FUTU_CTX
+    with _FUTU_LOCK:
+        if _FUTU_CTX is not None:
+            try:
+                _FUTU_CTX.close()
+            except Exception:
+                pass
+            _FUTU_CTX = None
+
+
 def cache_path(market):
     tag = "hk" if market == "港股" else "us"
     return os.path.join(CACHE_DIR, f"global_{tag}.pkl")
@@ -196,6 +208,7 @@ def build_data(market, log=print):
         for code, bars in ex.map(_fetch, ordered):
             if len(bars) >= 200:
                 bars_map[code] = bars
+    close_futu()
     if not bars_map:
         raise RuntimeError(f"{market} 日线数据为空：富途 OpenD / Yahoo / 东财均未返回有效数据")
     dates = sorted({b["date"] for bars in bars_map.values() for b in bars})
