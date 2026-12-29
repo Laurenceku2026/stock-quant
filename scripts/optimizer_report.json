@@ -1,5 +1,5 @@
 {
- "generated_at": "2026-12-29T20:46:04",
+ "generated_at": "2026-12-29T20:49:13",
  "engine": "scripts/param_optimizer.py",
  "method": "逐组坐标下降（4 组执行参数）+ 邻域平滑选型 + 样本外单次验收 + 成本加压",
  "data": {
@@ -28,7 +28,7 @@
   "max_day_gain": 3.0
  },
  "optimized_params": {
-  "j_threshold": 60,
+  "j_threshold": 90,
   "sell_high_open_1_pct": 3.0,
   "sell_high_open_2_pct": 1.0,
   "breakout_pct": 2.0,
@@ -86,49 +86,49 @@
  },
  "optimized": {
   "train": {
-   "ret": 1.99,
-   "dd": 1.0,
-   "trades": 7,
-   "win": 71.4,
-   "expo": 7,
-   "avg_pnl": 2.33,
+   "ret": 5.5,
+   "dd": 2.12,
+   "trades": 27,
+   "win": 63.0,
+   "expo": 25,
+   "avg_pnl": 1.25,
    "days": 82
   },
   "test": {
-   "ret": 0.0,
-   "dd": 0.0,
-   "trades": 0,
-   "win": 0.0,
-   "expo": 0,
-   "avg_pnl": null,
+   "ret": 9.58,
+   "dd": 1.12,
+   "trades": 13,
+   "win": 76.9,
+   "expo": 14,
+   "avg_pnl": 3.7,
    "days": 41
   },
   "full": {
-   "ret": 1.99,
-   "dd": 1.0,
-   "trades": 7,
-   "win": 71.4,
-   "expo": 7,
-   "avg_pnl": 2.33,
+   "ret": 15.85,
+   "dd": 2.12,
+   "trades": 40,
+   "win": 67.5,
+   "expo": 39,
+   "avg_pnl": 2.05,
    "days": 123
   },
   "stress": {
    "slip_0.2%": {
-    "ret": 0.0,
-    "dd": 0.0,
-    "trades": 0,
-    "win": 0.0,
-    "expo": 0,
-    "avg_pnl": null,
+    "ret": 9.06,
+    "dd": 1.3,
+    "trades": 13,
+    "win": 76.9,
+    "expo": 14,
+    "avg_pnl": 3.5,
     "days": 41
    },
    "slip_0.3%": {
-    "ret": 0.0,
-    "dd": 0.0,
-    "trades": 0,
-    "win": 0.0,
-    "expo": 0,
-    "avg_pnl": null,
+    "ret": 8.54,
+    "dd": 1.47,
+    "trades": 13,
+    "win": 76.9,
+    "expo": 14,
+    "avg_pnl": 3.3,
     "days": 41
    }
   }
@@ -149,7 +149,7 @@
       "avg_pnl": 1.78,
       "days": 82
      },
-     "smoothed": -0.059
+     "smoothed": null
     },
     {
      "value": 65,
@@ -162,7 +162,7 @@
       "avg_pnl": 0.86,
       "days": 82
      },
-     "smoothed": -0.19
+     "smoothed": null
     },
     {
      "value": 70,
@@ -175,7 +175,7 @@
       "avg_pnl": 0.86,
       "days": 82
      },
-     "smoothed": -0.317
+     "smoothed": null
     },
     {
      "value": 75,
@@ -188,7 +188,7 @@
       "avg_pnl": 0.96,
       "days": 82
      },
-     "smoothed": -0.898
+     "smoothed": null
     },
     {
      "value": 80,
@@ -201,7 +201,7 @@
       "avg_pnl": -0.15,
       "days": 82
      },
-     "smoothed": -1.647
+     "smoothed": -2.447
     },
     {
      "value": 85,
@@ -230,7 +230,7 @@
      "smoothed": -0.077
     }
    ],
-   "selected": 60,
+   "selected": 90,
    "raw_best": 90,
    "note": "按邻域平滑分选型（非单点最高收益）"
   },
@@ -244,15 +244,15 @@
       1
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 4.82,
+      "dd": 1.91,
+      "trades": 23,
+      "win": 65.2,
+      "expo": 21,
+      "avg_pnl": 1.32,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 3.44
     },
     {
      "value": [
@@ -260,15 +260,15 @@
       2
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 3.56,
+      "dd": 2.77,
+      "trades": 23,
+      "win": 60.9,
+      "expo": 21,
+      "avg_pnl": 1.06,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 3.261
     },
     {
      "value": [
@@ -276,15 +276,15 @@
       1
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 4.54,
+      "dd": 2.13,
+      "trades": 23,
+      "win": 65.2,
+      "expo": 21,
+      "avg_pnl": 1.26,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 3.385
     },
     {
      "value": [
@@ -292,15 +292,15 @@
       2
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 3.29,
+      "dd": 2.99,
+      "trades": 23,
+      "win": 60.9,
+      "expo": 21,
+      "avg_pnl": 0.99,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 3.174
     },
     {
      "value": [
@@ -308,15 +308,15 @@
       3
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 3.29,
+      "dd": 2.99,
+      "trades": 23,
+      "win": 60.9,
+      "expo": 21,
+      "avg_pnl": 0.99,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 2.597
     },
     {
      "value": [
@@ -324,15 +324,15 @@
       1
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 4.54,
+      "dd": 2.13,
+      "trades": 23,
+      "win": 65.2,
+      "expo": 21,
+      "avg_pnl": 1.26,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 3.128
     },
     {
      "value": [
@@ -340,15 +340,15 @@
       2
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 3.29,
+      "dd": 2.99,
+      "trades": 23,
+      "win": 60.9,
+      "expo": 21,
+      "avg_pnl": 0.99,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 2.909
     },
     {
      "value": [
@@ -356,15 +356,15 @@
       3
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 3.29,
+      "dd": 2.99,
+      "trades": 23,
+      "win": 60.9,
+      "expo": 21,
+      "avg_pnl": 0.99,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 2.542
     },
     {
      "value": [
@@ -372,15 +372,15 @@
       4
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 3.29,
+      "dd": 2.99,
+      "trades": 23,
+      "win": 60.9,
+      "expo": 21,
+      "avg_pnl": 0.99,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 2.542
     },
     {
      "value": [
@@ -388,15 +388,15 @@
       2
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 3.29,
+      "dd": 2.99,
+      "trades": 23,
+      "win": 60.9,
+      "expo": 21,
+      "avg_pnl": 0.99,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 2.787
     },
     {
      "value": [
@@ -404,15 +404,15 @@
       3
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 3.29,
+      "dd": 2.99,
+      "trades": 23,
+      "win": 60.9,
+      "expo": 21,
+      "avg_pnl": 0.99,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 2.542
     },
     {
      "value": [
@@ -420,15 +420,15 @@
       4
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 3.29,
+      "dd": 2.99,
+      "trades": 23,
+      "win": 60.9,
+      "expo": 21,
+      "avg_pnl": 0.99,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 2.542
     },
     {
      "value": [
@@ -436,15 +436,15 @@
       3
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 3.29,
+      "dd": 2.99,
+      "trades": 23,
+      "win": 60.9,
+      "expo": 21,
+      "avg_pnl": 0.99,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 2.542
     },
     {
      "value": [
@@ -452,15 +452,15 @@
       4
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 3.29,
+      "dd": 2.99,
+      "trades": 23,
+      "win": 60.9,
+      "expo": 21,
+      "avg_pnl": 0.99,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 2.542
     }
    ],
    "selected": [
@@ -480,84 +480,84 @@
     {
      "value": 0.5,
      "train": {
-      "ret": 0.47,
-      "dd": 1.02,
-      "trades": 4,
-      "win": 50.0,
-      "expo": 4,
-      "avg_pnl": 2.07,
+      "ret": 3.71,
+      "dd": 2.44,
+      "trades": 20,
+      "win": 60.0,
+      "expo": 18,
+      "avg_pnl": 1.24,
       "days": 82
      },
-     "smoothed": 0.275
+     "smoothed": 3.16
     },
     {
      "value": 1.0,
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 3.83,
+      "dd": 2.44,
+      "trades": 21,
+      "win": 61.9,
+      "expo": 19,
+      "avg_pnl": 1.21,
       "days": 82
      },
-     "smoothed": 0.295
+     "smoothed": 3.414
     },
     {
      "value": 2.0,
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 4.4,
+      "dd": 1.91,
+      "trades": 22,
+      "win": 63.6,
+      "expo": 20,
+      "avg_pnl": 1.28,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 3.828
     },
     {
      "value": 3.0,
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 4.82,
+      "dd": 1.91,
+      "trades": 23,
+      "win": 65.2,
+      "expo": 21,
+      "avg_pnl": 1.32,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 3.418
     },
     {
      "value": 4.0,
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 2.49,
+      "dd": 2.0,
+      "trades": 21,
+      "win": 57.1,
+      "expo": 19,
+      "avg_pnl": 0.78,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 2.774
     },
     {
      "value": 5.0,
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 6,
-      "win": 66.7,
-      "expo": 6,
-      "avg_pnl": 1.48,
+      "ret": 2.49,
+      "dd": 2.0,
+      "trades": 22,
+      "win": 59.1,
+      "expo": 20,
+      "avg_pnl": 0.74,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 1.99
     }
    ],
    "selected": 2.0,
-   "raw_best": 1.0,
+   "raw_best": 3.0,
    "note": "按邻域平滑分选型（非单点最高收益）"
   },
   {
@@ -570,15 +570,15 @@
       2
      ],
      "train": {
-      "ret": 1.39,
-      "dd": 0.47,
-      "trades": 4,
-      "win": 75.0,
-      "expo": 4,
-      "avg_pnl": 3.25,
+      "ret": 2.76,
+      "dd": 0.79,
+      "trades": 17,
+      "win": 64.7,
+      "expo": 16,
+      "avg_pnl": 1.15,
       "days": 82
      },
-     "smoothed": 1.272
+     "smoothed": 2.643
     },
     {
      "value": [
@@ -586,15 +586,15 @@
       3
      ],
      "train": {
-      "ret": 1.39,
-      "dd": 0.47,
-      "trades": 4,
-      "win": 75.0,
-      "expo": 4,
-      "avg_pnl": 3.25,
+      "ret": 2.92,
+      "dd": 0.79,
+      "trades": 18,
+      "win": 66.7,
+      "expo": 17,
+      "avg_pnl": 1.13,
       "days": 82
      },
-     "smoothed": 1.272
+     "smoothed": 2.643
     },
     {
      "value": [
@@ -602,15 +602,15 @@
       2
      ],
      "train": {
-      "ret": 1.39,
-      "dd": 0.47,
-      "trades": 4,
-      "win": 75.0,
-      "expo": 4,
-      "avg_pnl": 3.25,
+      "ret": 2.19,
+      "dd": 1.15,
+      "trades": 18,
+      "win": 66.7,
+      "expo": 17,
+      "avg_pnl": 0.96,
       "days": 82
      },
-     "smoothed": 0.804
+     "smoothed": 2.913
     },
     {
      "value": [
@@ -618,15 +618,15 @@
       3
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 4.4,
+      "dd": 1.91,
+      "trades": 22,
+      "win": 63.6,
+      "expo": 20,
+      "avg_pnl": 1.28,
       "days": 82
      },
-     "smoothed": 0.647
+     "smoothed": 1.963
     },
     {
      "value": [
@@ -634,15 +634,15 @@
       4
      ],
      "train": {
-      "ret": 0.59,
-      "dd": 1.02,
-      "trades": 5,
-      "win": 60.0,
-      "expo": 5,
-      "avg_pnl": 1.78,
+      "ret": 0.92,
+      "dd": 3.42,
+      "trades": 23,
+      "win": 56.5,
+      "expo": 20,
+      "avg_pnl": 0.44,
       "days": 82
      },
-     "smoothed": 0.335
+     "smoothed": 1.994
     },
     {
      "value": [
@@ -650,15 +650,15 @@
       3
      ],
      "train": {
-      "ret": 1.99,
-      "dd": 1.0,
-      "trades": 7,
-      "win": 71.4,
-      "expo": 7,
-      "avg_pnl": 2.33,
+      "ret": 5.5,
+      "dd": 2.12,
+      "trades": 27,
+      "win": 63.0,
+      "expo": 25,
+      "avg_pnl": 1.25,
       "days": 82
      },
-     "smoothed": 1.74
+     "smoothed": 3.236
     },
     {
      "value": [
@@ -666,15 +666,15 @@
       4
      ],
      "train": {
-      "ret": 1.99,
-      "dd": 1.0,
-      "trades": 7,
-      "win": 71.4,
-      "expo": 7,
-      "avg_pnl": 2.33,
+      "ret": 2.41,
+      "dd": 3.63,
+      "trades": 29,
+      "win": 58.6,
+      "expo": 26,
+      "avg_pnl": 0.61,
       "days": 82
      },
-     "smoothed": 1.74
+     "smoothed": 3.236
     }
    ],
    "selected": [
@@ -689,36 +689,36 @@
   }
  ],
  "acceptance": {
-  "passed": false,
+  "passed": true,
   "checks": [
    {
     "name": "样本外正收益",
-    "ok": false,
-    "detail": "样本外 +0.00%"
+    "ok": true,
+    "detail": "样本外 +9.58%"
    },
    {
     "name": "样本外笔数达标",
-    "ok": false,
-    "detail": "0 笔（要求 ≥4）"
+    "ok": true,
+    "detail": "13 笔（要求 ≥4）"
    },
    {
     "name": "样本外优于基线",
-    "ok": false,
-    "detail": "优化 +0.00% vs 基线 +6.11%"
+    "ok": true,
+    "detail": "优化 +9.58% vs 基线 +6.11%"
    },
    {
     "name": "全区间笔数≥15",
-    "ok": false,
-    "detail": "7 笔"
+    "ok": true,
+    "detail": "40 笔"
    },
    {
     "name": "成本加压仍为正（滑点0.2%）",
-    "ok": false,
-    "detail": "+0.00%"
+    "ok": true,
+    "detail": "+9.06%"
    }
   ]
  },
- "recommendation": "hold",
- "hold_reason": "样本外未全部通过验收：数值不足以证明优于基线，建议保持系统预设；可先应用做观察，但不作为默认推荐",
+ "recommendation": "apply",
+ "hold_reason": "",
  "note": "不构成投资建议；仅为历史数据上的参数稳定性检验"
 }

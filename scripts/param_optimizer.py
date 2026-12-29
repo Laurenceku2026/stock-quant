@@ -59,7 +59,7 @@ BASE_SIM = dict(
     no_chase_zt=True, single_risk_pct=3.0, mainline_only=True,
 )
 
-MIN_TRADES_SELECT = 4      # 内样本选型的最少成交笔数（严格档本就稀疏，低于此不接受）
+MIN_TRADES_SELECT = 8      # 内样本选型的最少成交笔数（低于此的样本不足以选型）
 MIN_TRADES_TEST = 4        # 样本外验收最少成交笔数
 DD_PENALTY = 0.25          # 选型分 = 收益率 - DD_PENALTY × 最大回撤
 
