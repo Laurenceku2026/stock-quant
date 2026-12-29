@@ -58,6 +58,12 @@ MAX_QPS = 12.0
 HISTORY_CACHE_TTL = 1800
 _HISTORY_CACHE = {}
 _UNLOCK_CACHE = {}
+# 解禁原始数据按月缓存：Tushare share_float 在个别解禁日存在上万行重复记录，区间查询会被
+# 10000 条上限截断（旧实现只能二分递归到逐日，30 天一次查询耗时 ~30 秒）。
+# 现按自然月 + offset 分页一次性拿全并去重，按解禁日分桶缓存 30 分钟，选股/回测多日窗口复用。
+_UNLOCK_MONTH_CACHE = {}   # (ym, token) -> (ts, ok, err, {day: frozenset((ts_code, ann_date))})
+_UNLOCK_MONTH_LOCK = threading.Lock()
+UNLOCK_CACHE_TTL = 1800
 LAST_UNLOCK_ERROR = ""
 
 
@@ -356,55 +362,190 @@ def get_reduction_codes(buy_date, lookback_days=REDUCTION_LOOKBACK_DAYS, token=N
     return codes
 
 
+def _unlock_month_range(ym):
+    """自然月 YYYYMM -> (该月第一天, 该月最后一天)"""
+    y, m = int(ym[:4]), int(ym[4:6])
+    nxt = datetime(y + 1, 1, 1) if m == 12 else datetime(y, m + 1, 1)
+    return f"{ym}01", (nxt - timedelta(days=1)).strftime("%Y%m%d")
+
+
+def _fetch_unlock_range_pages(start, end, token=None, logger=None):
+    """分页拉取 [start, end] 区间解禁记录；Tushare 单页 10000 行、offset 上限 10 万（≈10 页）。"""
+    rows_all, off = [], 0
+    while True:
+        rows, err = tushare_call_checked(
+            "share_float",
+            {"start_date": start, "end_date": end, "limit": 10000, "offset": off},
+            "ts_code,ann_date,float_date", token=token, logger=logger,
+        )
+        if err:
+            return rows_all, err
+        rows_all.extend(rows)
+        if len(rows) < 10000:
+            return rows_all, ""
+        off += 10000
+        if off > 100000:
+            return rows_all, f"{start}-{end} 解禁记录超过 offset 上限（约 10 万行）"
+
+
+def _fetch_unlock_block(start, end, token=None, logger=None):
+    """拉取一个时间段解禁记录；超过 offset 上限时自动按日细分，保证数据完整。"""
+    rows, err = _fetch_unlock_range_pages(start, end, token=token, logger=logger)
+    if not err:
+        return rows, ""
+    if "offset" in err or "10 万行" in err:
+        sub_rows = []
+        cur = datetime.strptime(start, "%Y%m%d")
+        last = datetime.strptime(end, "%Y%m%d")
+        while cur <= last:
+            day = cur.strftime("%Y%m%d")
+            r, e = _fetch_unlock_range_pages(day, day, token=token, logger=logger)
+            if e:
+                return sub_rows, e
+            sub_rows.extend(r)
+            cur += timedelta(days=1)
+        return sub_rows, ""
+    return rows, err
+
+
+def _load_unlock_month(ym, token=None, logger=None):
+    """加载一个自然月的全部限售解禁记录（去重后按 float_date 分桶缓存），返回 (ok, err)。
+
+    Tushare share_float 在个别解禁日有上万行重复记录（同一 ts_code/ann_date/float_date 重复数千次），
+    原先按区间查询会被 10000 条上限截断、只能二分到逐日（一次 30 天查询 ~30 秒）。
+    现按周分块 + offset 分页并发拉全（单块超 10 万行上限自动按日细分），仅首次加载成本，
+    之后 30 分钟内所有多日窗口 / 回测逐日调用都直接命中内存缓存。
+    """
+    tok = token or TOKEN
+    key = (ym, tok)
+    cached = _UNLOCK_MONTH_CACHE.get(key)
+    if cached and time.time() - cached[0] < UNLOCK_CACHE_TTL:
+        return cached[1], cached[2]
+    start, end = _unlock_month_range(ym)
+    # 切分为 7 天一块（Tushare offset 上限 10 万行，按月直接查会超限）
+    blocks = []
+    cur = datetime.strptime(start, "%Y%m%d")
+    last = datetime.strptime(end, "%Y%m%d")
+    while cur <= last:
+        b_end = min(cur + timedelta(days=6), last)
+        blocks.append((cur.strftime("%Y%m%d"), b_end.strftime("%Y%m%d")))
+        cur = b_end + timedelta(days=1)
+
+    rows_all, errors = [], []
+    with ThreadPoolExecutor(max_workers=min(10, len(blocks))) as ex:
+        results = list(ex.map(
+            lambda b: _fetch_unlock_block(b[0], b[1], token=token, logger=logger), blocks))
+    for rows, err in results:
+        if err:
+            errors.append(err)
+        else:
+            rows_all.extend(rows)
+    if errors:
+        _UNLOCK_MONTH_CACHE[key] = (time.time(), False, "；".join(errors[:2]), {})
+        return False, "；".join(errors[:2])
+
+    buckets = {}
+    for r in rows_all:
+        code = str(r.get("ts_code") or "").strip()
+        fdate = str(r.get("float_date") or "").strip()
+        if not code or len(fdate) != 8:
+            continue
+        buckets.setdefault(fdate, set()).add((code, str(r.get("ann_date") or "99999999")))
+    frozen = {d: frozenset(v) for d, v in buckets.items()}
+    _UNLOCK_MONTH_CACHE[key] = (time.time(), True, "", frozen)
+    return True, ""
+
+
+def install_unlock_pack(day_buckets, token=None):
+    """把云端解禁数据包（{day: [[ts_code, ann_date], ...]}）装入按月缓存，返回装载的月份数。"""
+    if not isinstance(day_buckets, dict) or not day_buckets:
+        return 0
+    tok = token or TOKEN
+    by_month = {}
+    for day, recs in day_buckets.items():
+        day = str(day or "")
+        if len(day) != 8 or not day.isdigit():
+            continue
+        buckets = by_month.setdefault(day[:6], {})
+        buckets[day] = frozenset((str(c), str(a)) for c, a in (recs or []) if c)
+    now = time.time()
+    for ym, buckets in by_month.items():
+        _UNLOCK_MONTH_CACHE[(ym, tok)] = (now, True, "", buckets)
+    return len(by_month)
+
+
+def build_unlock_pack(months, token=None, logger=None):
+    """构建解禁数据包（供 ECS 上传 Supabase Storage）：返回 {day: [[ts_code, ann_date], ...]}。"""
+    tok = token or TOKEN
+    out = {}
+    for ym in months or []:
+        ok, err = _load_unlock_month(str(ym), token=token, logger=logger)
+        if not ok:
+            if logger:
+                logger(f"⚠️ 解禁数据包跳过 {ym}: {str(err)[:100]}")
+            continue
+        c = _UNLOCK_MONTH_CACHE.get((str(ym), tok))
+        if not c or not c[1]:
+            continue
+        for day, recs in c[3].items():
+            out[day] = [[code, ann] for code, ann in sorted(recs)]
+    return out
+
+
 def get_unlock_codes(buy_date, forward_days=180, token=None, logger=None):
-    """未来 N 天解禁股票集合；只使用信号日前已公告记录，失败返回 None（不得当作无解禁）。"""
+    """未来 N 天解禁股票集合；只使用信号日前已公告记录，失败返回 None（不得当作无解禁）。
+
+    解禁原始数据按自然月分页缓存在内存 30 分钟：单日选股只拉 1-2 个月；
+    回测逐日调用时每个新月份只拉一次，后续都是内存查询。
+    """
     global LAST_UNLOCK_ERROR
     cache_key = (buy_date, int(forward_days), token or TOKEN)
     cached = _UNLOCK_CACHE.get(cache_key)
     if cached and time.time() - cached[0] < 1800:
         return None if cached[1] is None else set(cached[1])
     end = datetime.strptime(buy_date, "%Y%m%d")
-    start = end + timedelta(days=1)
-    finish = end + timedelta(days=forward_days)
-    codes, errors = set(), []
-
-    def fetch_range(range_start, range_end):
-        rows, err = tushare_call_checked(
-            "share_float", {"start_date": range_start, "end_date": range_end},
-            "ts_code,ann_date,float_date", token=token, logger=logger,
-        )
-        if err:
-            errors.append(err)
-            return
-        # 官方单次上限 10000 条；达到上限时继续二分，避免半年数据被静默截断。
-        if len(rows) >= 10000 and range_start < range_end:
-            mid_dt = datetime.strptime(range_start, "%Y%m%d")
-            end_dt = datetime.strptime(range_end, "%Y%m%d")
-            mid = (mid_dt + (end_dt - mid_dt) / 2).strftime("%Y%m%d")
-            if mid < range_end:
-                fetch_range(range_start, mid)
-                fetch_range((datetime.strptime(mid, "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d"), range_end)
-                return
-            errors.append("单日解禁记录达到 10000 条上限，无法确认完整性")
-            return
-        for r in rows:
-            # 防止使用信号日之后才公告的解禁信息，避免回溯未来函数。
-            if (r.get("ann_date") or "99999999") <= buy_date and (r.get("ts_code") or "").strip():
-                codes.add(r["ts_code"].strip())
-
-    segments, cur = [], start
+    finish = end + timedelta(days=int(forward_days))
+    months, days = [], []
+    cur = end + timedelta(days=1)
     while cur <= finish:
-        seg_end = min(cur + timedelta(days=29), finish)
-        segments.append((cur.strftime("%Y%m%d"), seg_end.strftime("%Y%m%d")))
-        cur = seg_end + timedelta(days=1)
-    with ThreadPoolExecutor(max_workers=min(6, len(segments))) as ex:
-        list(ex.map(lambda seg: fetch_range(*seg), segments))
+        ym = cur.strftime("%Y%m")
+        if ym not in months:
+            months.append(ym)
+        days.append(cur.strftime("%Y%m%d"))
+        cur += timedelta(days=1)
+    tok = token or TOKEN
+    todo = []
+    for ym in months:
+        c = _UNLOCK_MONTH_CACHE.get((ym, tok))
+        if not (c and time.time() - c[0] < UNLOCK_CACHE_TTL):
+            todo.append(ym)
+    if len(todo) == 1:
+        _load_unlock_month(todo[0], token=token, logger=logger)
+    elif todo:
+        with ThreadPoolExecutor(max_workers=min(4, len(todo))) as ex:
+            list(ex.map(lambda m: _load_unlock_month(m, token=token, logger=logger), todo))
+    codes, errors = set(), []
+    for ym in months:
+        c = _UNLOCK_MONTH_CACHE.get((ym, tok))
+        if not c:
+            errors.append(f"{ym} 解禁数据未加载")
+            continue
+        if not c[1]:
+            if c[2] and c[2] not in errors:
+                errors.append(c[2])
+            continue
+        buckets = c[3]
+        for day in [d for d in days if d[:6] == ym]:
+            for ts_code, ann_date in buckets.get(day, ()):
+                # 防止使用信号日之后才公告的解禁信息，避免回溯未来函数。
+                if ann_date <= buy_date:
+                    codes.add(ts_code)
     if errors:
         LAST_UNLOCK_ERROR = "；".join(errors[:2])
         result = None
     else:
         LAST_UNLOCK_ERROR = ""
-        result = set(codes)
+        result = codes
     _UNLOCK_CACHE[cache_key] = (time.time(), None if result is None else set(result))
     (logger or log)(
         f"未来 {forward_days} 天解禁查询失败，已停止筛选" if result is None

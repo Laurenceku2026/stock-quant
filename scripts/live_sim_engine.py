@@ -313,6 +313,85 @@ def schedule_hist_pack(compact):
     threading.Thread(target=_work, daemon=True, name="hist-pack-export").start()
 
 
+# ==================== 云端解禁数据快照 unlock_pack（供 Streamlit App 选股/回测秒级读取） ====================
+
+UNLOCK_PACK_OBJECT = os.environ.get("SIM_UNLOCK_PACK_OBJECT", "unlock_pack.json.gz")
+_UNLOCK_PACK_UPLOADING = threading.Event()
+
+
+def _unlock_pack_months():
+    """覆盖范围：过去 24 个月 + 未来 4 个月（含默认近半年回测与全年选股所需窗口）"""
+    from datetime import date
+    today = date.today()
+    out = []
+    for delta in range(-24, 5):
+        mm = today.month + delta
+        yy = today.year + (mm - 1) // 12
+        mm = (mm - 1) % 12 + 1
+        out.append(f"{yy:04d}{mm:02d}")
+    return out
+
+
+def _build_unlock_pack_bytes():
+    import gzip as _gzip
+    import json as _json
+    import signal_core as core
+    buckets = core.build_unlock_pack(_unlock_pack_months(), token=os.environ.get("TUSHARE_TOKEN") or None, logger=log)
+    if not buckets:
+        return None
+    payload = {"generated_at": time.time(), "day_buckets": buckets}
+    return _gzip.compress(_json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def upload_unlock_pack(data):
+    if not (SUPABASE_URL and SUPABASE_KEY) or not data:
+        return False
+    url = f"{SUPABASE_URL}/storage/v1/object/{HIST_PACK_BUCKET}/{UNLOCK_PACK_OBJECT}"
+    req = urllib.request.Request(url, data=data, method="POST", headers={
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "apikey": SUPABASE_KEY,
+        "Content-Type": "application/octet-stream",
+        "x-upsert": "true",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            log(f"unlock_pack 已上传云端 {HIST_PACK_BUCKET}/{UNLOCK_PACK_OBJECT}: "
+                f"{len(data) / 1024:.0f}KB HTTP {resp.status}")
+            return True
+    except Exception as e:
+        log(f"⚠️ unlock_pack 上传失败（App 将回退 Tushare）: {str(e)[:140]}")
+        return False
+
+
+def schedule_unlock_pack():
+    """每日后台构建并上传解禁数据快照：不阻塞引擎主循环，失败不影响模拟盘与推送"""
+    today = time.strftime("%Y%m%d")
+    meta = load_cache("unlock_pack_meta.json", max_age_sec=172800)
+    if meta and meta.get("day") == today and os.path.exists(_cache_path("unlock_pack.json.gz")):
+        return
+    if _UNLOCK_PACK_UPLOADING.is_set():
+        return
+    _UNLOCK_PACK_UPLOADING.set()
+
+    def _work():
+        try:
+            data = _build_unlock_pack_bytes()
+            if not data:
+                log("⚠️ unlock_pack 生成无数据，跳过上传")
+                return
+            with open(_cache_path("unlock_pack.json.gz"), "wb") as f:
+                f.write(data)
+            if upload_unlock_pack(data):
+                save_cache("unlock_pack_meta.json",
+                           {"day": today, "uploaded_at": time.time(), "size": len(data)})
+        except Exception as e:
+            log(f"⚠️ unlock_pack 生成失败（App 回退 Tushare）: {str(e)[:140]}")
+        finally:
+            _UNLOCK_PACK_UPLOADING.clear()
+
+    threading.Thread(target=_work, daemon=True, name="unlock-pack-export").start()
+
+
 # ==================== 每日数据刷新（双源：Tushare 历史 + 富途板块） ====================
 
 def _extract_ohlc(hist_compact, code, today):
@@ -417,6 +496,7 @@ def refresh_daily_data(force=False, hist_compact=None):
     compact = {"day": day, "last_trade_day": trade_days[-1], "dates": dates, "bars": bars}
     save_hist_compact(compact)
     schedule_hist_pack(compact)
+    schedule_unlock_pack()
     reduction = sorted(core.get_reduction_codes(trade_days[-1], lookback_days=180))
 
     # 4) 富途活跃板块指数订阅目标（富途异常不阻断 Tushare 日线刷新）
@@ -1250,6 +1330,10 @@ def main():
             schedule_hist_pack(_hc)
     except Exception as e:
         log(f"⚠️ hist_pack 定时任务启动失败（不影响引擎）: {str(e)[:120]}")
+    try:
+        schedule_unlock_pack()
+    except Exception as e:
+        log(f"⚠️ unlock_pack 定时任务启动失败（不影响引擎）: {str(e)[:120]}")
     daily_by_market = {mk: (daily if mk == "A股" else {}) for mk in MARKETS}
     log("常驻三市场实时模拟盘引擎已启动（A股/港股/美股 · 富途实时热点 + 主线四层共振 + 短线买卖规则 + 准时微信推送）")
 

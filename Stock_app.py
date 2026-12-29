@@ -6269,6 +6269,37 @@ def _hist_from_pack(pack, pool):
     return hist
 
 
+# ---- 云端解禁数据缓存包（unlock_pack）：选股/回测的解禁查询从 Tushare 数十秒降到秒级 ----
+
+_UNLOCK_PACK_OBJECT = "unlock_pack.json.gz"
+_UNLOCK_PACK_STATE = {"ts": 0.0, "ok": False}
+
+
+def _ensure_unlock_pack(core):
+    """从 Supabase Storage 预载解禁数据包到 signal_core 月缓存（进程内缓存：成功 6 小时 / 失败 10 分钟重试）。
+    pack 缺失、过期（超过 3 天）或下载失败时静默回退 Tushare，不影响功能。"""
+    if not SUPABASE_URL or not SUPABASE_SECRET_KEY or core is None:
+        return False
+    ttl = 21600 if _UNLOCK_PACK_STATE.get("ok") else 600
+    if time.time() - _UNLOCK_PACK_STATE.get("ts", 0.0) < ttl:
+        return bool(_UNLOCK_PACK_STATE.get("ok"))
+    ok = False
+    try:
+        import gzip as _gzip
+        url = f"{SUPABASE_URL.rstrip('/')}/storage/v1/object/{_HIST_PACK_BUCKET}/{_UNLOCK_PACK_OBJECT}"
+        resp = requests.get(url, headers=_hist_pack_headers(), timeout=(5, 20))
+        if resp.status_code == 200 and len(resp.content) >= 64:
+            data = json.loads(_gzip.decompress(resp.content))
+            gen = float(data.get("generated_at") or 0)
+            # 超过 3 天视为过期（新公告未包含，会影响 ann_date<=信号日 的过滤），回退 Tushare 保证准确
+            if gen > 0 and time.time() - gen <= 3 * 86400:
+                ok = core.install_unlock_pack(data.get("day_buckets") or {}) > 0
+    except Exception:
+        ok = False
+    _UNLOCK_PACK_STATE.update({"ts": time.time(), "ok": ok})
+    return ok
+
+
 def run_user_screener(
     *,
     hot_days=3,
@@ -6326,6 +6357,7 @@ def run_user_screener(
         return res
     _report(2, "正在读取 A 股交易日历…")
     core = _load_signal_core()
+    _ensure_unlock_pack(core)
     trade_days = core.get_trade_days()
     if len(trade_days) < max(year_ma + 15, 100):
         return [], {"error": f"交易日不足（仅 {len(trade_days)} 天）"}
@@ -7024,6 +7056,7 @@ def run_simulator(screen_kwargs, sim_kwargs, progress=None):
         )
         return res
     core = _load_signal_core()
+    _ensure_unlock_pack(core)
     import sim_trader
 
     _report(2, "正在读取 A 股交易日历…")
