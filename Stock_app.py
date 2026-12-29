@@ -34,6 +34,7 @@ import math
 import requests
 import json
 import time
+import threading
 import hashlib
 import hmac
 from datetime import datetime, timedelta, timezone
@@ -2593,7 +2594,7 @@ def ensure_user_settings(user_id: str, email: str, access_token: str = None) -> 
     try:
         headers = get_supabase_headers(use_secret=True)
         check_url = f"{SUPABASE_URL}/rest/v1/user_settings?user_id=eq.{user_id}"
-        check_response = requests.get(check_url, headers=headers)
+        check_response = requests.get(check_url, headers=headers, timeout=(5, 10))
         
         if check_response.status_code == 200 and check_response.json():
             return True
@@ -2615,9 +2616,22 @@ def ensure_user_settings(user_id: str, email: str, access_token: str = None) -> 
         return False
 
 
+def _finish_login_bookkeeping(user_id: str, user_email: str, access_token: str) -> None:
+    """登录后的非关键记录放在后台执行，不阻塞用户进入系统。"""
+    try:
+        if ensure_user_settings(user_id, user_email, access_token):
+            update_user_profile(
+                user_id,
+                {"last_sign_in_at": datetime.now().isoformat()},
+                access_token,
+            )
+    except Exception as e:
+        print(f"登录后资料更新失败（不影响登录）: {str(e)[:160]}")
+
+
 def sign_in(email: str, password: str) -> tuple:
     """
-    用户登录
+    用户登录：只等待 Auth 认证；用户设置与最后登录时间在后台补写。
     返回: (success, message, user_id, user_email, access_token, refresh_token)
     """
     try:
@@ -2630,21 +2644,27 @@ def sign_in(email: str, password: str) -> tuple:
             "email": email,
             "password": password
         }
-        response = requests.post(url, headers=headers, json=data)
-        
+        response = requests.post(url, headers=headers, json=data, timeout=(5, 12))
+
         if response.status_code == 200:
             resp_data = response.json()
             user_id = resp_data.get("user", {}).get("id")
             user_email = resp_data.get("user", {}).get("email")
             access_token = resp_data.get("access_token")
             refresh_token = resp_data.get("refresh_token")
-            
-            ensure_user_settings(user_id, user_email, access_token)
-            update_user_profile(user_id, {"last_sign_in_at": datetime.now().isoformat()}, access_token)
-            
+
+            threading.Thread(
+                target=_finish_login_bookkeeping,
+                args=(user_id, user_email, access_token),
+                daemon=True,
+                name="login-bookkeeping",
+            ).start()
+
             return True, "登录成功", user_id, user_email, access_token, refresh_token
         else:
             return False, "邮箱或密码错误", None, None, None, None
+    except requests.Timeout:
+        return False, "登录服务响应超时，请检查网络后重试；不要连续点击", None, None, None, None
     except Exception as e:
         return False, f"登录失败: {str(e)}", None, None, None, None
 
@@ -2719,7 +2739,7 @@ def request_password_reset(email: str) -> tuple:
             f"{SUPABASE_URL}/auth/v1/recover",
             headers={"apikey": SUPABASE_PUBLISHABLE_KEY, "Content-Type": "application/json"},
             json={"email": email, "redirect_to": "https://stock-quant-strategy.streamlit.app/"},
-            timeout=20,
+            timeout=(5, 25),
         )
         if resp.status_code in (200, 204):
             return True, "重置密码邮件已发送，请查收邮箱（含垃圾邮件）并按邮件链接设置新密码"
@@ -2729,6 +2749,8 @@ def request_password_reset(email: str) -> tuple:
         except Exception:
             msg = resp.text[:200]
         return False, f"发送失败: {msg}"
+    except requests.Timeout:
+        return False, "邮件服务响应超时，邮件可能仍在发送；请等待 1 分钟后检查收件箱，不要连续点击"
     except Exception as e:
         return False, f"发送失败: {str(e)}"
 
@@ -3005,7 +3027,7 @@ def update_user_profile(user_id: str, data: dict, access_token: str = None, trus
     try:
         headers = get_supabase_headers(use_secret=True)
         url = f"{SUPABASE_URL}/rest/v1/user_settings?user_id=eq.{user_id}"
-        response = requests.patch(url, headers=headers, json=data)
+        response = requests.patch(url, headers=headers, json=data, timeout=(5, 10))
         return response.status_code in [200, 204]
     except Exception as e:
         print(f"更新用户资料失败: {e}")
@@ -3638,6 +3660,7 @@ def _apply_sign_in(user_id, user_email, access_token, refresh_token, action_hint
 def _open_change_password_dialog():
     """已登录用户自助修改密码"""
     st.caption(f"当前账号：{st.session_state.get('user_email', '')}")
+    st.caption("提交后请等待处理完成，不要重复点击。")
     with st.form("change_password_form", border=False):
         cur = st.text_input("当前密码", type="password", key="chg_pwd_cur")
         new = st.text_input("新密码（至少 6 位）", type="password", key="chg_pwd_new")
@@ -3663,11 +3686,13 @@ def _open_change_password_dialog():
 def _open_forgot_password_dialog():
     """未登录用户通过邮箱接收重置密码链接"""
     st.caption("输入注册邮箱，系统会发送一封重置密码邮件；按邮件内链接设置新密码后即可登录。")
+    st.caption("邮件服务通常几秒内响应，慢时可能需要 20–30 秒。提交后请等待，不要连续点击。")
     with st.form("forgot_password_form", border=False):
         email = st.text_input("注册邮箱", key="forgot_pwd_email")
         submitted = st.form_submit_button("发送重置邮件", type="primary", use_container_width=True)
         if submitted:
-            with st.spinner("正在发送..."):
+            st.toast("正在发送重置邮件，请勿重复点击…", icon="⏳")
+            with st.spinner("正在发送，请勿重复点击..."):
                 ok, msg = request_password_reset(email)
             if ok:
                 st.success(msg)
@@ -3681,6 +3706,7 @@ def _open_login_dialog(action_hint: str = ""):
     """游客点击需登录的操作时弹出的登录窗口（复用 sign_in / sign_up）"""
     if action_hint:
         st.caption(f"登录后即可使用「{action_hint}」功能，您的个人配置将自动同步。")
+    st.caption("提交后请等待验证完成，不要重复点击。")
     tab_login, tab_reg, tab_forgot = st.tabs([t()["login_btn"], t()["register"], "忘记密码"])
     with tab_login:
         with st.form("dlg_login_form", border=False):
@@ -3691,7 +3717,8 @@ def _open_login_dialog(action_hint: str = ""):
                 if not email or not password:
                     st.warning("请填写邮箱和密码")
                 else:
-                    with st.spinner("登录中..."):
+                    st.toast("正在验证账号，请勿重复点击…", icon="⏳")
+                    with st.spinner("正在安全验证，请勿重复点击..."):
                         success, msg, user_id, user_email, access_token, refresh_token = sign_in(email, password)
                         if success:
                             _apply_sign_in(user_id, user_email, access_token, refresh_token, action_hint)
@@ -3760,6 +3787,7 @@ def render_login_form():
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         st.markdown(f"<h1 style='text-align: center;'>{t()['app_title']}</h1>", unsafe_allow_html=True)
+        st.caption("登录验证通常几秒内完成；提交后请等待，不要重复点击。")
         
         with st.form("login_form", border=True):
             email = st.text_input(t()["email"], key="login_email")
@@ -3770,7 +3798,8 @@ def render_login_form():
                 if not email or not password:
                     st.warning("请填写邮箱和密码")
                 else:
-                    with st.spinner("登录中..."):
+                    st.toast("正在验证账号，请勿重复点击…", icon="⏳")
+                    with st.spinner("正在安全验证，请勿重复点击..."):
                         success, msg, user_id, user_email, access_token, refresh_token = sign_in(email, password)
                         if success:
                             st.session_state.authenticated = True
