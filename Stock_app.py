@@ -346,6 +346,12 @@ def current_market():
     return mk if mk in MARKET_OPTIONS else "A股"
 
 
+def display_username(email: str) -> str:
+    """登录后展示的用户名：取邮箱 @ 前部分并将首字母大写（其余字符原样保留）"""
+    s = str(email or "").split("@")[0]
+    return (s[:1].upper() + s[1:]) if s else s
+
+
 def _on_market_change(widget_key):
     """任一处市场选择器变更，同步全局市场状态与所有选择器并清空旧市场结果"""
     new_mk = st.session_state.get(widget_key, "A股")
@@ -10146,7 +10152,7 @@ def render_sidebar():
         # 2) 登录用户 / 访客入口
         if st.session_state.authenticated and not st.session_state.admin_mode:
             user_email = st.session_state.user_email
-            username = user_email.split('@')[0] if user_email else user_email
+            username = display_username(user_email)
             user_id = st.session_state.user_id
             access_token = st.session_state.get("access_token")
 
@@ -10313,7 +10319,7 @@ def render_main_app():
         if pending_action:
             st.toast(f"✅ 登录成功，请再次点击「{pending_action}」继续操作")
     else:
-        username = st.session_state.user_email.split('@')[0] if st.session_state.user_email else st.session_state.user_email
+        username = display_username(st.session_state.user_email)
         st.markdown(f"<h3 style='text-align: left;'>{t()['welcome']}, {username}</h3>", unsafe_allow_html=True)
         profile = get_user_profile(user_id, access_token)
         if profile.get("subscription_tier") == "free":
