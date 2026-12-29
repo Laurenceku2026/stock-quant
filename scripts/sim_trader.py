@@ -188,6 +188,7 @@ def run_simulation(
     peak = start_cash
     max_drawdown = 0.0
     consecutive_losses = 0
+    cooldown_days = 0
 
     n_sim_days = max(1, len(sim_date_list))
     for day_idx, d in enumerate(sim_date_list):
@@ -275,9 +276,15 @@ def run_simulation(
         signals_count += len(signals)
         held_codes = {pos["code"] for pos in positions}
         slots = min(max_new_per_day, max_positions - len(positions))
-        # 连亏 2 笔降档 50%，连亏 3 笔空仓 1 日；退潮期按前一交易日胜率近似降档
-        if consecutive_losses >= 3:
+        # 连亏 2 笔降档 50%，连亏 3 笔空仓 1 日（冷却到期后清零连亏计数，避免无成交导致永久锁死）
+        if cooldown_days > 0:
             slots = 0
+            cooldown_days -= 1
+            if cooldown_days == 0:
+                consecutive_losses = 0
+        elif consecutive_losses >= 3:
+            slots = 0
+            cooldown_days = 1
         elif consecutive_losses == 2:
             slots = max(0, slots // 2)
         candidates = [s for s in signals if s["code"] not in held_codes]
