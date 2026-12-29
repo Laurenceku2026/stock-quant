@@ -26,6 +26,7 @@ AI量化股票系统 - 完整版本 v4.0
 # - 板块缓存刷新函数
 #===================
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import numpy as np
 import random
@@ -2730,6 +2731,151 @@ def request_password_reset(email: str) -> tuple:
         return False, f"发送失败: {msg}"
     except Exception as e:
         return False, f"发送失败: {str(e)}"
+
+
+def set_password_with_token(access_token: str, new_password: str) -> tuple:
+    """使用 Supabase recovery token 设置新密码（无需旧密码）"""
+    if not access_token:
+        return False, "重置链接无效，请重新获取"
+    if len(new_password) < 6:
+        return False, "新密码长度至少 6 位"
+    headers = {
+        "apikey": SUPABASE_PUBLISHABLE_KEY,
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
+    }
+    try:
+        url = f"{SUPABASE_URL}/auth/v1/user"
+        gr = requests.get(url, headers=headers, timeout=20)
+        if gr.status_code != 200:
+            return False, "重置链接无效或已过期，请重新发送重置邮件"
+        try:
+            nonce = (gr.json() or {}).get("nonce")
+        except Exception:
+            nonce = None
+        body = {"password": new_password}
+        if nonce:
+            body["nonce"] = nonce
+        resp = requests.put(url, headers=headers, json=body, timeout=20)
+        if resp.status_code in (200, 204):
+            return True, "密码已重置"
+        try:
+            err = resp.json()
+            msg = err.get("msg") or err.get("error_description") or err.get("message") or str(err)
+        except Exception:
+            msg = resp.text[:200]
+        return False, f"设置新密码失败: {msg}"
+    except Exception as e:
+        return False, f"设置新密码失败: {str(e)}"
+
+
+# Supabase recovery 邮件链接默认把 access_token 放在 URL hash（#access_token=...&type=recovery），
+# hash 不会发送到 Streamlit 服务端。用同源父页面 JS 把 hash 参数转成 query 参数并刷新，
+# 随后 Python 读取 query params 完成重置密码；转换前先清掉 hash，降低 token 残留。
+_AUTH_RECOVERY_REDIRECT_HTML = """
+<script>
+(function () {
+  try {
+    var loc = window.parent.location;
+    var raw = loc.hash.replace(/^#/, '');
+    if (!raw) return;
+    var p = new URLSearchParams(raw);
+    var type = p.get('type') || '';
+    var isAuth = type === 'recovery' || p.has('access_token') ||
+                 p.get('error_code') === 'otp_expired' ||
+                 (p.get('error_description') || '').toLowerCase().indexOf('expired') >= 0 ||
+                 (p.get('error_description') || '').toLowerCase().indexOf('invalid') >= 0;
+    if (!isAuth) return;
+    var q = new URLSearchParams(loc.search);
+    q.set('_sb_auth_cb', '1');
+    p.forEach(function (v, k) { q.set(k, v); });
+    var target = loc.pathname + '?' + q.toString();
+    try { window.parent.history.replaceState(null, '', loc.pathname + loc.search); } catch (e) {}
+    window.parent.location.replace(target);
+  } catch (e) {}
+})();
+</script>
+"""
+
+
+def _handle_auth_recovery_redirect():
+    """注入同源 JS，把 Supabase 邮件回调的 hash 参数转为 Streamlit 可读的 query 参数"""
+    if st.session_state.get("_auth_recovery_js_injected"):
+        return
+    components.html(_AUTH_RECOVERY_REDIRECT_HTML, height=0)
+    st.session_state["_auth_recovery_js_injected"] = True
+
+
+def _process_auth_recovery_callback():
+    """处理密码重置邮件回调：过期提示 / 验证 recovery token / 进入设置新密码页"""
+    qp = st.query_params
+    if qp.get("_sb_auth_cb") != "1":
+        return
+    error_code = str(qp.get("error_code") or "")
+    error_desc = str(qp.get("error_description") or "")
+    if error_code == "otp_expired" or "expired" in error_desc.lower() or "invalid" in error_desc.lower():
+        try:
+            st.query_params.clear()
+        except Exception:
+            pass
+        st.session_state["_auth_notice"] = "重置密码链接已过期或无效，请重新发送重置邮件"
+        _open_forgot_password_dialog()
+        return
+
+    token = qp.get("access_token")
+    if str(qp.get("type") or "") == "recovery" and token:
+        try:
+            st.query_params.clear()
+        except Exception:
+            pass
+        headers = {
+            "apikey": SUPABASE_PUBLISHABLE_KEY,
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        valid = False
+        try:
+            r = requests.get(f"{SUPABASE_URL}/auth/v1/user", headers=headers, timeout=20)
+            valid = r.status_code == 200
+        except Exception:
+            valid = False
+        if valid:
+            st.session_state["_recovery_access_token"] = token
+            st.session_state["_recovery_pending"] = True
+        else:
+            st.session_state["_auth_notice"] = "重置链接无效或已过期，请重新发送重置邮件"
+            _open_forgot_password_dialog()
+
+
+def render_reset_password_form():
+    """recovery 链接验证通过后的整页设置新密码表单"""
+    st.markdown("## 🔑 设置新密码")
+    st.caption("重置链接已验证通过，请设置新密码（至少 6 位）。设置成功后请使用新密码重新登录。")
+    with st.form("reset_password_form", border=True):
+        new = st.text_input("新密码", type="password", key="reset_pwd_new")
+        confirm = st.text_input("确认新密码", type="password", key="reset_pwd_confirm")
+        submitted = st.form_submit_button("保存新密码", type="primary", use_container_width=True)
+        if submitted:
+            if not new:
+                st.warning("请输入新密码")
+            elif len(new) < 6:
+                st.warning("新密码长度至少 6 位")
+            elif new != confirm:
+                st.warning("两次输入的新密码不一致")
+            else:
+                with st.spinner("正在设置新密码..."):
+                    ok, msg = set_password_with_token(st.session_state.get("_recovery_access_token"), new)
+                if ok:
+                    st.session_state["_recovery_pending"] = False
+                    st.session_state["_recovery_access_token"] = None
+                    st.session_state["_recovery_done"] = True
+                    st.rerun()
+                else:
+                    st.error(msg)
+    if st.button("返回登录", use_container_width=True):
+        st.session_state["_recovery_pending"] = False
+        st.session_state["_recovery_access_token"] = None
+        st.rerun()
 
 
 def sign_out():
@@ -9739,7 +9885,21 @@ def main():
     """主函数：控制页面流程"""
     
     init_session_state()
-    
+
+    # 密码重置邮件回调优先处理：hash -> query -> 验证 recovery token -> 设置新密码
+    _handle_auth_recovery_redirect()
+    _process_auth_recovery_callback()
+    if st.session_state.get("_recovery_pending"):
+        render_reset_password_form()
+        return
+    if st.session_state.get("_recovery_done"):
+        st.session_state["_recovery_done"] = False
+        st.success("密码已重置，请使用新密码登录")
+        _open_login_dialog()
+    if st.session_state.get("_auth_notice"):
+        st.warning(st.session_state["_auth_notice"])
+        st.session_state["_auth_notice"] = None
+
     # ===== 重要：在任何页面渲染之前处理支付回调 =====
     # ================================================
     
