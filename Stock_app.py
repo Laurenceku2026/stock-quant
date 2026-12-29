@@ -3248,6 +3248,8 @@ def parse_stock_code(code: str) -> Tuple[str, str]:
         return "SZ", code
     elif code.endswith(".SH"):
         return "SH", code
+    elif code.endswith(".US"):
+        return "US", code
     
     # 纯数字，自动识别市场
     if code.isdigit():
@@ -3265,6 +3267,11 @@ def parse_stock_code(code: str) -> Tuple[str, str]:
         else:
             return "A", code
     
+    # 美股字母代码（如 AAPL / NVDA / BRK.B / BRK-B）
+    import re as _re
+    if _re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,7}", code):
+        return "US", f"{code}.US"
+
     # 无法识别
     return "UNKNOWN", code
 
@@ -3294,6 +3301,8 @@ def validate_stock_code(code: str) -> Tuple[bool, str]:
             return True, formatted
         else:
             return False, f"无效沪市代码: {code}，应为6位数字"
+    elif market == "US":
+        return False, f"已识别为美股 {formatted}，但当前日线/选股/主线/模拟盘引擎尚未接入美股数据，暂不支持录入"
     else:
         return False, f"无法识别股票代码: {code}，请检查后重试"
 
@@ -3508,6 +3517,47 @@ def get_stock_daily(ts_code: str, days: int = 120) -> pd.DataFrame:
     if hit is not None:
         return hit.copy()
     df = _get_stock_daily_uncached(ts_code, days)
+    _set_session_cache(ck, df)
+    return df
+
+
+# 各市场大盘指数：A股走 Tushare；港美股走东财公开日线（secid 恒指100.HSI / 标普500 100.SPX）
+MARKET_INDEX_MAP = {
+    "A股": ("上证指数", "000001.SH", None),
+    "港股": ("恒生指数", "100.HSI", "100.HSI"),
+    "美股": ("标普500", "100.SPX", "100.SPX"),
+}
+
+
+def _get_market_index_daily(market: str, days: int = 120) -> pd.DataFrame:
+    """按市场返回大盘指数日线；失败返回空 DataFrame，绝不使用模拟值"""
+    index_name, code, secid = MARKET_INDEX_MAP.get(market, MARKET_INDEX_MAP["A股"])
+    if secid is None:
+        return get_stock_daily(code, days=days)
+    ck = f"index_daily_{secid}_{days}"
+    hit = _get_session_cache(ck)
+    if hit is not None:
+        return hit.copy()
+    try:
+        beg = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
+        url = (
+            "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+            f"?secid={secid}&klt=101&fqt=1&beg={beg}&end=20500101"
+            "&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
+        )
+        resp = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+        j = resp.json() or {}
+        klines = ((j.get("data") or {}).get("klines") or [])
+        rows = []
+        for line in klines:
+            p = str(line).split(",")
+            if len(p) >= 6:
+                rows.append({"date": p[0], "open": float(p[1]), "close": float(p[2]),
+                             "high": float(p[3]), "low": float(p[4]), "volume": float(p[5])})
+        df = pd.DataFrame(rows)
+    except Exception as e:
+        print(f"获取{index_name}日线失败: {str(e)[:120]}")
+        df = pd.DataFrame()
     _set_session_cache(ck, df)
     return df
 
@@ -5264,13 +5314,27 @@ def get_index_technical_indicators(index_code: str = "000001.SH") -> Dict:
 # ==================== 10大重点财经新闻（Google News RSS） ====================
 # 无需 API Key，聚合美联储/加息、关税、贸易战、中美最新政策等主题；
 # 用标准库解析 RSS，缓存 30 分钟，失败保留上一次成功数据，避免拖慢页面。
-# (主题标签, 查询词, hl, gl, ceid, TOP10 配额)
-FINANCE_NEWS_QUERIES = [
-    ("🏦 美联储/加息", "Federal Reserve interest rate OR Fed rate hike OR FOMC when:2d", "en-US", "US", "US:en", 3),
-    ("⚔️ 关税/贸易战", "tariff OR trade war when:2d", "en-US", "US", "US:en", 3),
-    ("🏛️ 美国政策", "White House OR US policy OR executive order when:2d", "en-US", "US", "US:en", 2),
-    ("🇨🇳 政策/宏观", "美联储 OR 加息 OR 降息 OR 关税 OR 贸易战 OR 央行 OR 降准 OR A股 OR 美股 when:2d", "zh-CN", "CN", "CN:zh-Hans", 2),
-]
+# (主题标签, 查询词, hl, gl, ceid, TOP10 配额) —— 按市场分别取新闻，避免港/美市场看到 A 股口径
+FINANCE_NEWS_QUERIES_BY_MARKET = {
+    "A股": [
+        ("🏦 美联储/加息", "Federal Reserve interest rate OR Fed rate hike OR FOMC when:2d", "en-US", "US", "US:en", 3),
+        ("⚔️ 关税/贸易战", "tariff OR trade war when:2d", "en-US", "US", "US:en", 3),
+        ("🏛️ 美国政策", "White House OR US policy OR executive order when:2d", "en-US", "US", "US:en", 2),
+        ("🇨🇳 政策/宏观", "美联储 OR 加息 OR 降息 OR 关税 OR 贸易战 OR 央行 OR 降准 OR A股 OR 美股 when:2d", "zh-CN", "CN", "CN:zh-Hans", 2),
+    ],
+    "港股": [
+        ("🇭🇰 恒指/恒生科技", "Hang Seng Index OR Hang Seng TECH OR HSI when:2d", "en-US", "US", "US:en", 3),
+        ("💰 南向资金/港股通", "南向资金 OR 港股通 OR 港股 OR 恒生指数 when:2d", "zh-CN", "CN", "CN:zh-Hans", 3),
+        ("🏢 港股龙头/财报", "Hong Kong stocks OR HKEX OR Tencent OR Alibaba OR Meituan earnings when:2d", "en-US", "US", "US:en", 2),
+        ("🏛️ 政策/流动性", "Hong Kong monetary authority OR HKD OR China stimulus when:2d", "en-US", "US", "US:en", 2),
+    ],
+    "美股": [
+        ("🏦 美联储/利率", "Federal Reserve interest rate OR FOMC OR inflation when:2d", "en-US", "US", "US:en", 3),
+        ("📊 美股大盘/财报", "S&P 500 OR Nasdaq OR Wall Street OR earnings when:2d", "en-US", "US", "US:en", 3),
+        ("🤖 科技龙头", "Nvidia OR Apple OR Microsoft OR Tesla OR Amazon when:2d", "en-US", "US", "US:en", 2),
+        ("⚔️ 关税/政策", "tariff OR White House OR US policy OR executive order when:2d", "en-US", "US", "US:en", 2),
+    ],
+}
 
 # 过滤明显无关或敏感的噪声条目，保证财经简报纯粹
 _FINANCE_NEWS_EXCLUDE = (
@@ -5279,15 +5343,16 @@ _FINANCE_NEWS_EXCLUDE = (
 )
 
 
-def _fetch_finance_news_uncached(limit: int = 10) -> List[Dict]:
-    """抓取 Google News RSS 多主题财经新闻，按主题配额+时间排序、去重、过滤噪声"""
+def _fetch_finance_news_uncached(limit: int = 10, market: str = "A股") -> List[Dict]:
+    """抓取 Google News RSS 多主题财经新闻（按市场切换主题），按配额+时间排序、去重、过滤噪声"""
     import xml.etree.ElementTree as ET
     from email.utils import parsedate_to_datetime
     import urllib.parse
 
+    queries = FINANCE_NEWS_QUERIES_BY_MARKET.get(market, FINANCE_NEWS_QUERIES_BY_MARKET["A股"])
     buckets: Dict[str, List[Dict]] = {}
     seen = set()
-    for topic, q, hl, gl, ceid, _quota in FINANCE_NEWS_QUERIES:
+    for topic, q, hl, gl, ceid, _quota in queries:
         time.sleep(0.4)  # 主题间轻微节流，降低 Google News 限流概率
         url = ("https://news.google.com/rss/search?q="
                + urllib.parse.quote(q) + f"&hl={hl}&gl={gl}&ceid={ceid}")
@@ -5343,7 +5408,7 @@ def _fetch_finance_news_uncached(limit: int = 10) -> List[Dict]:
     # 按主题配额取，保证 TOP10 覆盖美联储/加息、关税/贸易战、美国政策、中国宏观
     picked = []
     used = set()
-    for topic, _q, _hl, _gl, _ceid, quota in FINANCE_NEWS_QUERIES:
+    for topic, _q, _hl, _gl, _ceid, quota in queries:
         for n in buckets.get(topic, [])[:quota]:
             if n["link"] not in used:
                 picked.append(n)
@@ -5361,20 +5426,85 @@ def _fetch_finance_news_uncached(limit: int = 10) -> List[Dict]:
     return picked[:limit]
 
 
-def get_finance_news(limit: int = 10) -> List[Dict]:
-    """获取10大重点财经新闻（缓存30分钟；失败保留上一次成功数据）"""
-    ck = "finance_news_v1"
+def _is_english_title(title: str) -> bool:
+    """判断是否以英文为主的新闻标题"""
+    import re as _re
+    s = str(title or "")
+    return len(_re.findall(r"[A-Za-z]", s)) >= 8 and len(_re.findall(r"[\u4e00-\u9fff]", s)) < 3
+
+
+def _translate_news_titles(news: List[Dict]) -> List[Dict]:
+    """英文标题用 DeepSeek 译成简体中文，保留英文原题（中英文对照）。
+    无 Key / 超时 / 失败时静默降级为英文原题，绝不伪造译文。
+    """
+    if not DEEPSEEK_API_KEY or not news:
+        return news
+    import hashlib, json, re as _re, urllib.request
+    cache = st.session_state.setdefault("_news_title_trans", {})
+    todo = []
+    for i, n in enumerate(news):
+        title = n.get("title") or ""
+        if not _is_english_title(title):
+            continue
+        key = hashlib.md5(title.encode("utf-8")).hexdigest()
+        if key in cache:
+            n["title_zh"] = cache[key]
+        else:
+            todo.append((i, key, title))
+    if not todo:
+        return news
+    lines = "\n".join(f"{idx + 1}. {title}" for idx, (_i, _k, title) in enumerate(todo))
+    prompt = (
+        "你是财经新闻编译。把下列英文财经标题逐条译成简体中文，保留公司名、指数、数字与代码原意，"
+        "不增改事实，不写解释。严格按「序号. 译文」每行一条输出，共 "
+        f"{len(todo)} 条：\n{lines}"
+    )
+    try:
+        payload = json.dumps({
+            "model": DEEPSEEK_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1, "max_tokens": 1200,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            DEEPSEEK_BASE_URL.rstrip("/") + "/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            j = json.load(resp)
+        text = (j.get("choices") or [{}])[0].get("message", {}).get("content", "")
+        mapped = {}
+        for line in str(text).splitlines():
+            m = _re.match(r"^\s*(\d+)\s*[.、)]\s*(.+)$", line)
+            if m:
+                k = int(m.group(1)) - 1
+                if 0 <= k < len(todo):
+                    mapped[k] = m.group(2).strip()
+        for k, (i, key, _title) in enumerate(todo):
+            zh = mapped.get(k, "")
+            if zh and not _is_english_title(zh):
+                cache[key] = zh
+                news[i]["title_zh"] = zh
+    except Exception as e:
+        print(f"[news] 英文标题中文翻译跳过（降级英文原题）: {str(e)[:100]}")
+    return news
+
+
+def get_finance_news(limit: int = 10, market: str = None) -> List[Dict]:
+    """获取10大重点财经新闻（按市场隔离缓存30分钟；英文标题附中文翻译）"""
+    market = market or st.session_state.get("market", "A股")
+    ck = f"finance_news_v1_{market}"
     hit = _get_session_cache(ck, ttl=1800)
     if hit is not None:
-        return list(hit)[:limit]
-    res = _fetch_finance_news_uncached(max(limit, 30))
+        return _translate_news_titles(list(hit)[:limit])
+    res = _fetch_finance_news_uncached(max(limit, 30), market=market)
     if res:
         _set_session_cache(ck, res)
-        return res[:limit]
+        return _translate_news_titles(res[:limit])
     # 兜底：返回上一次成功的缓存（即使已过期），避免空白
     entry = st.session_state.get("_app_data_cache", {}).get(ck)
     if entry and entry.get("ok"):
-        return list(entry["val"])[:limit]
+        return _translate_news_titles(list(entry["val"])[:limit])
     return []
 
 
@@ -6635,30 +6765,39 @@ def render_futu_live_hot_panel(compact=False):
 
 
 def render_finance_news():
-    """十大重点财经新闻 Tab"""
-    st.markdown("#### 📰 十大重点财经新闻")
-    st.caption("聚焦美联储/加息、关税、贸易战与中美最新政策 · 来源 Google News 聚合，点击标题跳转原文 · 每 30 分钟更新")
+    """十大重点财经新闻 Tab（按左侧市场选择切换主题，英文标题附中文译文）"""
+    market = st.session_state.get("market", "A股")
+    st.markdown(f"#### 📰 十大重点财经新闻（{market}）")
+    st.caption(
+        f"当前按 **{market}** 定向提取："
+        + {"A股": "美联储/关税 + 中国宏观政策", "港股": "恒指/恒生科技 + 南向资金 + 港股龙头财报", "美股": "美联储/利率 + 标普纳指财报 + 科技龙头"}.get(market, "全球宏观")
+        + " · 英文标题附简体中文译文（中英文对照） · 来源 Google News，每 30 分钟更新"
+    )
     with st.spinner("正在获取最新财经新闻..."):
-        news = get_finance_news(limit=10)
+        news = get_finance_news(limit=10, market=market)
     if not news:
         st.info("财经新闻暂时无法获取，请稍后点击刷新重试。")
         return
     for i, n in enumerate(news, 1):
-        title = (n["title"] or "").replace("|", "｜")
+        title_en = (n["title"] or "").replace("|", "｜")
+        title_zh = (n.get("title_zh") or "").replace("|", "｜")
         src = (n["source"] or "未知来源").replace("|", "｜")
+        head = f"[{title_zh}]({n['link']})" if title_zh else f"[{title_en}]({n['link']})"
+        sub = f"　<span style='color:#888;font-size:0.85em;'>{title_en}</span>" if title_zh else ""
         st.markdown(
-            f"{i}. **[{title}]({n['link']})**  \n"
+            f"{i}. **{head}**{sub}  \n"
             f"   <span style='color:#888;font-size:0.85em;'>{n['topic']} · {src} · {n['pub_date']}</span>",
             unsafe_allow_html=True,
         )
 
 
 def render_market_brief():
-    """市场简报模块（增加上证指数技术指标 + 独立权重配置）"""
+    """市场简报模块（按选择市场切换大盘指数与新闻；主线/选股/模拟盘仍为 A 股口径）"""
+    market = st.session_state.get("market", "A股")
     # 标题与刷新/权重按钮同一行，按钮靠最右
     col_title, col_refresh, col_weight = st.columns([8, 1, 1], vertical_alignment="center")
     with col_title:
-        st.markdown(f"### {t()['module1_title']}")
+        st.markdown(f"### {t()['module1_title']}（{market}）")
     with col_weight:
         render_weight_config_popover("market_brief", "市场简报")
     with col_refresh:
@@ -6666,6 +6805,14 @@ def render_market_brief():
 
     last_update = get_last_update_time("market_brief")
     st.caption(f"📅 最后更新: {last_update}")
+    if market == "A股":
+        st.caption("✅ 当前 A 股口径：大盘技术面（上证指数）+ 东财主线四层共振 + 富途实时热点 + Tushare 日线复盘 + 十大财经新闻，决策链完整。")
+    else:
+        st.caption(
+            f"🌍 当前 **{market}** 口径：大盘技术面与十大财经新闻已按 {market} 切换；"
+            "但「市场主线四层共振 / 10大龙头六维打分 / 5条件选股 / 实时模拟盘」基于 A 股涨跌停、连板、封单、T+1 与印花税机制，**不适用于港美股**，"
+            "相关模块仍显示 A 股数据，请勿据此直接交易港美股。"
+        )
 
     if refresh_btn:
         if not consume_free_trial(st.session_state.user_id, st.session_state.get("access_token")):
@@ -6677,8 +6824,9 @@ def render_market_brief():
         st.rerun()
 
     with st.spinner("正在获取市场数据..."):
-        # ===== 上证指数技术指标 =====
-        st.markdown("**📈 大盘技术分析（上证指数）**")
+        # ===== 大盘指数技术指标（按市场切换） =====
+        index_name = MARKET_INDEX_MAP.get(market, MARKET_INDEX_MAP["A股"])[0]
+        st.markdown(f"**📈 大盘技术分析（{index_name}）**")
 
         # 准备一个备用数据，确保任何情况下都有内容显示
         default_indicators = {
@@ -6691,8 +6839,7 @@ def render_market_brief():
         indicators = default_indicators.copy()
 
         try:
-            index_code = "000001.SH"
-            df_idx = get_stock_daily(index_code, days=120)
+            df_idx = _get_market_index_daily(market, days=120)
 
             # 明确标注数据截止日：大盘技术指标基于日线，非盘中实时
             if not df_idx.empty:
@@ -6773,29 +6920,32 @@ def render_market_brief():
                 })
 
         except Exception as err:
-            # 如果出错，保持使用默认数据，仅打印日志，不中断页面
-            print(f"获取指数数据失败，使用模拟数据: {err}")
+            df_idx = pd.DataFrame()
+            print(f"获取{index_name}指数数据失败: {err}")
 
-        # 显示5个卡片（始终使用 indicators 中的数据）
-        col_a, col_b, col_c, col_d, col_e = st.columns(5)
+        if df_idx.empty:
+            st.warning(f"⚠️ {index_name} 日线暂不可用，已跳过技术面（不展示模拟参考值）。")
+        else:
+            # 显示5个卡片（仅使用真实日线计算结果）
+            col_a, col_b, col_c, col_d, col_e = st.columns(5)
 
-        with col_a:
-            st.metric("趋势判断", indicators["trend_word"], delta=f"得分 {indicators['trend_score']:.0f}")
+            with col_a:
+                st.metric("趋势判断", indicators["trend_word"], delta=f"得分 {indicators['trend_score']:.0f}")
 
-        with col_b:
-            st.metric("MACD", indicators["macd_display"], delta=f"{indicators['macd_score']:.0f}分")
+            with col_b:
+                st.metric("MACD", indicators["macd_display"], delta=f"{indicators['macd_score']:.0f}分")
 
-        with col_c:
-            st.metric("KDJ", indicators["kdj_display"], delta=f"{indicators['kdj_score']:.0f}分")
+            with col_c:
+                st.metric("KDJ", indicators["kdj_display"], delta=f"{indicators['kdj_score']:.0f}分")
 
-        with col_d:
-            rsi_delta = "超买" if indicators["rsi_val"] > 70 else "超卖" if indicators["rsi_val"] < 30 else "正常"
-            st.metric("RSI", f"{indicators['rsi_val']:.0f}", delta=rsi_delta)
+            with col_d:
+                rsi_delta = "超买" if indicators["rsi_val"] > 70 else "超卖" if indicators["rsi_val"] < 30 else "正常"
+                st.metric("RSI", f"{indicators['rsi_val']:.0f}", delta=rsi_delta)
 
-        with col_e:
-            st.metric("布林带", indicators["boll_display"], delta=f"{indicators['boll_score']:.0f}分")
+            with col_e:
+                st.metric("布林带", indicators["boll_display"], delta=f"{indicators['boll_score']:.0f}分")
 
-        st.caption(f"📝 {indicators['summary_text']}")
+            st.caption(f"📝 {indicators['summary_text']}")
         st.markdown("---")
 
     # ==================== 市场主线总结（大盘技术分析之后、富途实时热点之前） ====================
@@ -8850,7 +9000,28 @@ def render_sidebar():
                 _open_login_dialog()
         st.markdown("---")
 
-        # 3) 连接状态（默认折起）
+        # 3) 市场选择（紧跟访客模式/登录信息）
+        st.markdown("### 🌍 市场选择")
+        market = st.selectbox("选择市场", MARKET_OPTIONS, index=0, key="market_selector", label_visibility="collapsed")
+        if market != st.session_state.get("market", "A股"):
+            st.session_state.market = market
+            st.rerun()
+        st.markdown("---")
+
+        # 4) 关于系统
+        with st.expander(t()["about_header"], expanded=True):
+            st.markdown(t()["about_text"])
+
+        # 5) 快速指南（默认折起）
+        with st.expander(t()["guide_header"], expanded=False):
+            st.markdown(t()["guide_text"])
+        st.markdown("---")
+
+        # 6) 微信买点提醒
+        render_wechat_push_settings()
+        st.markdown("---")
+
+        # 7) 连接状态（默认折起，紧邻联系我们上方）
         with st.expander("🔌 连接状态", expanded=False):
             st.caption("（探测真实接口，非仅看SDK）")
             try:
@@ -8865,27 +9036,6 @@ def render_sidebar():
                 st.caption("⚠️ 云端未配置 TUSHARE_TOKEN，请在 Streamlit Secrets 添加")
             elif not _ds["tushare"]:
                 st.caption("⚠️ Token 已配置但接口取数失败，检查积分/网络")
-        st.markdown("---")
-
-        # 4) 关于系统
-        with st.expander(t()["about_header"], expanded=True):
-            st.markdown(t()["about_text"])
-
-        # 5) 快速指南（默认折起）
-        with st.expander(t()["guide_header"], expanded=False):
-            st.markdown(t()["guide_text"])
-        st.markdown("---")
-
-        # 6) 市场选择
-        st.markdown("### 🌍 市场选择")
-        market = st.selectbox("选择市场", MARKET_OPTIONS, index=0, key="market_selector", label_visibility="collapsed")
-        if market != st.session_state.get("market", "A股"):
-            st.session_state.market = market
-            st.rerun()
-        st.markdown("---")
-
-        # 7) 微信买点提醒
-        render_wechat_push_settings()
         st.markdown("---")
 
         # 8) 联系我们（默认展开，可折起）
@@ -8988,6 +9138,14 @@ def render_main_app():
             st.session_state.sector_cache_loaded = True
         # 初始化各模块权重
         init_all_module_weights()
+
+    if st.session_state.get("market", "A股") != "A股":
+        _mk = st.session_state.get("market", "A股")
+        st.warning(
+            f"🌍 当前市场：**{_mk}** ｜ 「📰 十大重点财经新闻」与「📊 市场简报 · 大盘技术面」已按 {_mk} 切换；"
+            "但「⭐推荐股票池 / 🎯用户选股 / 🔍个股分析主线六维 / ⚡实操信号 / 📈历史回溯模拟 / 💼实时模拟盘」"
+            "仍基于 A 股涨跌停、连板、封单、T+1 与印花税口径，仅可作框架参考，不可直接用于港美股交易。"
+        )
 
     # 主页面 8 个独立平铺 Tab（「📈 历史回溯模拟」与「💼 实时模拟盘」同级；旧「🧪 回测功能」已下线）
     tab_news, tab_brief, tab_pool, tab_screener, tab_analysis, tab_signals, tab_hist, tab_sim = st.tabs([
