@@ -140,8 +140,11 @@ def run_simulation(
     screen_params=None,
     logger=None,
     sim_dates=None,
+    progress=None,
 ):
-    """执行模拟盘，返回绩效指标、净值曲线、交易明细、当前持仓"""
+    """执行模拟盘，返回绩效指标、净值曲线、交易明细、当前持仓
+    progress: 可选回调 (pct:int, text:str)，用于页面逐日回测进度条（0-100）
+    """
     p = dict(DEFAULT_SIM_PARAMS)
     if sim_params:
         p.update(sim_params)
@@ -186,7 +189,16 @@ def run_simulation(
     max_drawdown = 0.0
     consecutive_losses = 0
 
+    n_sim_days = max(1, len(sim_date_list))
     for day_idx, d in enumerate(sim_date_list):
+        if progress:
+            try:
+                progress(
+                    min(99, int(day_idx / n_sim_days * 100)),
+                    f"正在逐日回测 {d}（第 {day_idx + 1}/{n_sim_days} 个交易日）…",
+                )
+            except Exception:
+                pass
         # ---- 1) 当日持仓退出（高开分笔卖 > 止损 > 止盈 > 短线拥挤度/不涨停 > 到期）----
         remaining = []
         for pos in positions:
@@ -344,6 +356,11 @@ def run_simulation(
     closed = [t for t in trade_log if t["方向"] == "SELL"]
     wins = [t for t in closed if t["盈亏"] > 0]
     end_equity = equity_curve[-1]["equity"] if equity_curve else start_cash
+    if progress:
+        try:
+            progress(100, f"逐日回测完成，共 {n_sim_days} 个交易日")
+        except Exception:
+            pass
     log_fn(
         f"模拟盘完成 {sim_date_list[0]}~{last_day} | 起始 {start_cash:.0f} -> 期末 {end_equity:.2f} "
         f"| 收益率 {(end_equity / start_cash - 1) * 100:.2f}% | 交易 {len(closed)} 笔"

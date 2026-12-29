@@ -7002,18 +7002,31 @@ def render_user_screener():
 
 # ==================== 实时模拟盘 ====================
 
-def run_simulator(screen_kwargs, sim_kwargs):
-    """基于用户选股 6 条件 + 资金风控参数运行最近 N 个交易日的模拟盘（A股 Tushare / 港美股东财）"""
+def run_simulator(screen_kwargs, sim_kwargs, progress=None):
+    """基于用户选股 6 条件 + 资金风控参数运行最近 N 个交易日的模拟盘（A股 Tushare / 港美股东财）
+    progress: 可选回调 (pct:int, text:str)，用于页面实时进度条
+    """
+    def _report(pct, text):
+        if progress:
+            try:
+                progress(max(0, min(100, int(pct))), text)
+            except Exception:
+                pass
+
     mk = current_market()
     if mk != "A股":
+        _report(2, f"正在读取 {mk} 主线范围与候选池…")
         _allowed, _codes = get_mainline_scope(mk)
-        return mdata.run_global_simulation(
+        res = mdata.run_global_simulation(
             mk, {**screen_kwargs, **sim_kwargs},
             allowed_codes=_codes, hot_members=_global_hot_members(mk),
+            progress=_report,
         )
+        return res
     core = _load_signal_core()
     import sim_trader
 
+    _report(2, "正在读取 A 股交易日历…")
     end = datetime.now()
     start_date = str(sim_kwargs.get("start_date") or "").strip()
     end_date = str(sim_kwargs.get("end_date") or "").strip()
@@ -7051,6 +7064,7 @@ def run_simulator(screen_kwargs, sim_kwargs):
         except Exception:
             resonance_sectors = None
 
+    _report(6, "正在构建候选池（热点板块成分 + 龙头 + 年线）…")
     pool = core.build_candidate_pool(
         trade_days,
         topn=int(screen_kwargs["topn"]),
@@ -7061,12 +7075,14 @@ def run_simulator(screen_kwargs, sim_kwargs):
         include_ma=screen_kwargs["include_ma"],
         resonance_min=int(screen_kwargs.get("resonance_min", 0)),
         resonance_sectors=resonance_sectors,
+        progress=lambda p, t: _report(6 + p * 0.16, t),
     )
     if not pool:
         return {"error": "候选池为空，请检查 Tushare 数据"}
 
     # 与用户选股/实时监控一致：只做主线龙头（主线+热点板块+10大龙头成分内）
     if screen_kwargs.get("mainline_only", True):
+        _report(22, "正在限定主线龙头与热点板块范围…")
         allowed, allowed_codes = get_mainline_scope()
         pool = {
             c: e for c, e in pool.items()
@@ -7077,18 +7093,26 @@ def run_simulator(screen_kwargs, sim_kwargs):
             return {"error": "主线范围为空，请确认 ECS 主线快照已就绪或取消「只做主线龙头」"}
 
     hist_days = int(screen_kwargs["year_ma"]) + 35 + int(sim_kwargs["sim_days"])
-    hist = core.fetch_history(trade_days, pool, hist_days)
+    _report(26, f"正在拉取 {len(pool)} 只候选股近 {hist_days} 个交易日日线（最耗时的一步）…")
+    hist = core.fetch_history(
+        trade_days, pool, hist_days,
+        progress=lambda p, t: _report(26 + p * 0.38, t),
+    )
+    _report(66, f"正在查询近 {int(screen_kwargs['reduction_days'])} 天减持公告…")
     reduction_codes = (
         core.get_reduction_codes(trade_days[-1], lookback_days=int(screen_kwargs["reduction_days"]))
         if screen_kwargs.get("check_reduction", True) else set()
     )
     if screen_kwargs.get("check_unlock", True):
+        _report(70, "正在查询未来解禁数据…")
         unlock_check = core.get_unlock_codes(sim_dates[0], int(screen_kwargs.get("unlock_days", 180)))
         if unlock_check is None:
             return {"error": f"未来解禁数据查询失败，回溯已停止（数据未知不视为通过）：{core.LAST_UNLOCK_ERROR}"}
-    return sim_trader.run_simulation(
+    _report(76, "数据就绪，正在逐日回测模拟（T-1 出信号 · 次日开盘买入）…")
+    res = sim_trader.run_simulation(
         trade_days, pool, hist, reduction_codes,
         sim_dates=sim_dates,
+        progress=lambda p, t: _report(76 + p * 0.24, t),
         sim_params={**sim_kwargs, **{k: v for k, v in screen_kwargs.items()
                                     if k in ("short_rules", "sell_high_open_1_pct", "sell_high_open_2_pct",
                                              "sell_turnover_pct", "sell_stall_pct", "sell_j_high",
@@ -7111,6 +7135,8 @@ def run_simulator(screen_kwargs, sim_kwargs):
             "macd_strict": bool(screen_kwargs.get("macd_strict", False)),
         },
     )
+    _report(100, "模拟盘运行完成")
+    return res
 
 
 def _sim_uid(user_id, market="A股"):
@@ -7393,13 +7419,25 @@ def render_backtest_sim():
         if not consume_free_trial(st.session_state.user_id, st.session_state.get("access_token")):
             st.warning("免费 30 次已用完，请升级专业版")
         else:
-            with st.spinner("正在拉取热点板块与日线数据并运行模拟盘，约 60–90 秒..."):
-                try:
-                    res = run_simulator(cfg, cfg)
-                    st.session_state["sim_result"] = res
-                    st.session_state["sim_params"] = cfg
-                except Exception as e:
-                    st.session_state["sim_result"] = {"error": str(e)[:200]}
+            # 与用户选股一致的实时进度条：逐阶段提示，避免误以为卡死而重复点击
+            _bar = st.progress(0)
+            _label = st.empty()
+            _label.caption("⏳ 正在准备历史回溯模拟…")
+
+            def _sim_progress(pct, text):
+                _bar.progress(max(0, min(100, int(pct))))
+                _label.caption(f"⏳ {text}")
+
+            try:
+                res = run_simulator(cfg, cfg, progress=_sim_progress)
+                _bar.progress(100)
+                _label.caption("✅ 模拟盘运行完成")
+                st.session_state["sim_result"] = res
+                st.session_state["sim_params"] = cfg
+            except Exception as e:
+                _bar.empty()
+                _label.empty()
+                st.session_state["sim_result"] = {"error": str(e)[:200]}
 
     res = st.session_state.get("sim_result")
     if not res:

@@ -354,13 +354,21 @@ def screen_global_market(market, *, hot_days=3, topn=15, max_members=30,
     }
 
 
-def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
+def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None, progress=None):
     """
     港美股历史回溯模拟（与用户选股/实操信号/实时模拟盘共用同一套主线与短线规则）
     - T-1 收盘出信号，次日开盘买入；T+0、无涨跌停、按市场费率与股数单位
     - 卖出仅用通用规则：止损/止盈/高开分笔/均价线近似/放量滞涨/J回落/到期
+    progress: 可选回调 (pct:int, text:str)，用于页面进度条（0-100）
     """
     import signal_core as core
+
+    def _report(pct, text):
+        if progress:
+            try:
+                progress(max(0, min(100, int(pct))), text)
+            except Exception:
+                pass
     p = mp.get_profile(market)
     year_ma = int(cfg.get("year_ma", 250))
     half_ma = int(cfg.get("half_ma", 120))
@@ -377,6 +385,7 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
     lookback = min(2500, max(year_ma + 20, 280) + end_offset + 30)
     allowed = set(str(x) for x in (allowed_codes or []))
 
+    _report(3, f"正在获取 {market} 候选池（涨幅/成交额榜 + 热点成分）…")
     quotes = {}
     for by in ("pct", "amount"):
         for r in em_rank(market, by, limit=100):
@@ -389,6 +398,7 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
     if not ordered:
         return {"error": f"{market}候选池为空，请确认主线快照或放宽条件"}
 
+    _report(12, f"正在并发拉取 {len(ordered)} 只候选股近 {lookback} 日线（最耗时的一步）…")
     bars_map = {}
     with __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=8) as ex:
         for q, bars in zip(ordered, ex.map(lambda x: em_kline(x["code"], days=lookback), ordered)):
@@ -406,6 +416,7 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
     if len(dates) < 10:
         return {"error": f"{market}所选区间交易日不足（{len(dates)}天），请放宽起止日期"}
     trade_days = dates if (start_date or end_date) else dates[-(sim_days + 1):]
+    _report(22, f"日线已就绪，正在逐日回测（共 {len(trade_days) - 1} 个交易日）…")
 
     cash = start_cash
     positions = {}
@@ -436,7 +447,12 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
     def fee_sell(a):
         return max(a * comm_rate, min_comm) + a * tax_rate
 
+    n_steps = max(1, len(trade_days) - 1)
+    report_every = max(1, n_steps // 50)
     for i in range(1, len(trade_days)):
+        if i == 1 or i % report_every == 0 or i == len(trade_days) - 1:
+            _report(22 + i / n_steps * 76,
+                    f"正在逐日回测 {trade_days[i]}（第 {i}/{n_steps} 个交易日）…")
         sig_day = trade_days[i - 1]
         buy_day = trade_days[i]
         # 1) 先处理当日持仓卖出
@@ -575,6 +591,7 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
         eq = cash + sum(mark.values())
         equity_curve.append({"date": buy_day, "equity": round(eq, 2)})
 
+    _report(100, f"{market} 模拟盘运行完成")
     end_equity = equity_curve[-1]["equity"] if equity_curve else start_cash
     peak, mdd = start_cash, 0.0
     for e in equity_curve:
