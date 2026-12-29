@@ -85,6 +85,9 @@ def load_keys():
             keys[k] = os.environ[k]
     keys["SUPABASE_URL"] = keys.get("SUPABASE_URL") or keys.get("SUPABASE_STOCK_URL") or ""
     keys["SUPABASE_SECRET_KEY"] = keys.get("SUPABASE_SECRET_KEY") or keys.get("SUPABASE_STOCK_SECRET_KEY") or ""
+    # param_optimizer._mainline_scope 兼容旧变量名；ECS 的 .env 使用 SUPABASE_URL / SUPABASE_SECRET_KEY
+    keys["SUPABASE_STOCK_URL"] = keys["SUPABASE_URL"]
+    keys["SUPABASE_STOCK_SECRET_KEY"] = keys["SUPABASE_SECRET_KEY"]
     return keys
 
 
