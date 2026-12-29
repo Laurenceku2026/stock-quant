@@ -6264,7 +6264,7 @@ def _format_sim_table(rows, kind="positions"):
             if c not in df.columns:
                 df[c] = "-"
         return df[cols]
-    cols = ["买入时间", "卖出时间", "代码", "名称", "股数", "买入价", "卖出价", "盈亏(元)", "盈亏%", "持有天数", "原因/状态", "记录时间"]
+    cols = ["代码", "名称", "买入时间", "卖出时间", "股数", "买入价", "卖出价", "盈亏%", "持有天数", "原因/状态"]
     return df[[c for c in cols if c in df.columns]]
 
 
