@@ -7294,6 +7294,15 @@ def _bump_cfg_version(market):
     st.session_state[key] = int(st.session_state.get(key, 0)) + 1
 
 
+def _sync_session_cfgs(market, params):
+    """把新方案同步进本次会话里其他 Tab 已生成的 cfg（推荐池/实操信号等直接读 get_effective_rules，
+    若不刷新会沿用切换方案前的旧 j_threshold/高开阈值直到该 Tab 重新渲染）"""
+    for key in ("scr_cfg", "live_cfg", "back_cfg"):
+        c = st.session_state.get(key)
+        if isinstance(c, dict) and c.get("market", "A股") == market:
+            c.update({k: v for k, v in params.items() if k in c or k.startswith("_profile")})
+
+
 def _render_profile_bar(market):
     """策略方案条：应用离线优化参数 / 重置回系统预设（仅作用于当前登录用户本人）"""
     user_id = st.session_state.get("user_id")
@@ -7357,6 +7366,7 @@ def _render_profile_bar(market):
             })
             ok, msg = _save_user_strategy_profile(user_id, market, new)
             if ok:
+                _sync_session_cfgs(market, new)
                 _bump_cfg_version(market)
                 st.rerun()
             else:
@@ -7378,6 +7388,7 @@ def _render_profile_bar(market):
             })
             ok, msg = _save_user_strategy_profile(user_id, market, base)
             if ok:
+                _sync_session_cfgs(market, base)
                 _bump_cfg_version(market)
                 st.rerun()
             else:
