@@ -35,6 +35,7 @@ import requests
 import json
 import time
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 from datetime import datetime, timedelta, timezone
@@ -2629,6 +2630,10 @@ def ensure_user_settings(user_id: str, email: str, access_token: str = None) -> 
         return False
 
 
+# 复用 HTTPS 连接，避免每次登录/改密都重新进行 TCP + TLS 握手。
+_AUTH_HTTP = requests.Session()
+
+
 def _finish_login_bookkeeping(user_id: str, user_email: str, access_token: str) -> None:
     """登录后的非关键记录放在后台执行，不阻塞用户进入系统。"""
     try:
@@ -2645,12 +2650,16 @@ def _finish_login_bookkeeping(user_id: str, user_email: str, access_token: str) 
         print(f"登录后资料更新失败（不影响登录）: {str(e)[:160]}")
 
 
-def sign_in(email: str, password: str) -> tuple:
+def sign_in(email: str, password: str, progress=None) -> tuple:
     """
     用户登录：只等待 Auth 认证；用户设置与最后登录时间在后台补写。
     返回: (success, message, user_id, user_email, access_token, refresh_token)
     """
+    def report(percent, label):
+        if progress:
+            progress(percent, label)
     try:
+        report(15, "正在连接认证服务…")
         url = f"{SUPABASE_URL}/auth/v1/token?grant_type=password"
         headers = {
             "apikey": SUPABASE_PUBLISHABLE_KEY,
@@ -2660,7 +2669,9 @@ def sign_in(email: str, password: str) -> tuple:
             "email": email,
             "password": password
         }
-        response = requests.post(url, headers=headers, json=data, timeout=(5, 12))
+        report(55, "正在验证邮箱与密码…")
+        response = _AUTH_HTTP.post(url, headers=headers, json=data, timeout=(5, 12))
+        report(90, "正在建立登录会话…")
 
         if response.status_code == 200:
             resp_data = response.json()
@@ -2685,7 +2696,7 @@ def sign_in(email: str, password: str) -> tuple:
         return False, f"登录失败: {str(e)}", None, None, None, None
 
 
-def change_password(current_password: str, new_password: str) -> tuple:
+def change_password(current_password: str, new_password: str, progress=None) -> tuple:
     """
     已登录用户修改密码（Supabase Auth）
     先校验旧密码，再调用 PUT /auth/v1/user；若开启 Secure password change 则自动携带 nonce
@@ -2701,6 +2712,10 @@ def change_password(current_password: str, new_password: str) -> tuple:
         return False, "新密码长度至少 6 位"
     if new_password == current_password:
         return False, "新密码不能与当前密码相同"
+    def report(percent, label):
+        if progress:
+            progress(percent, label)
+    report(15, "正在校验当前密码并获取安全凭证…")
     headers = {
         "apikey": SUPABASE_PUBLISHABLE_KEY,
         "Authorization": f"Bearer {token}",
@@ -2708,18 +2723,24 @@ def change_password(current_password: str, new_password: str) -> tuple:
     }
     try:
         # 1) 校验旧密码（直接调 Auth token 接口，不写 last_sign_in_at，避免污染登录记录）
-        vr = requests.post(
-            f"{SUPABASE_URL}/auth/v1/token?grant_type=password",
-            headers={"apikey": SUPABASE_PUBLISHABLE_KEY, "Content-Type": "application/json"},
-            json={"email": email, "password": current_password},
-            timeout=20,
-        )
+        url = f"{SUPABASE_URL}/auth/v1/user"
+        # 校验旧密码与读取 nonce 互不依赖，并行执行以减少一次网络往返。
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            verify_future = pool.submit(
+                _AUTH_HTTP.post,
+                f"{SUPABASE_URL}/auth/v1/token?grant_type=password",
+                headers={"apikey": SUPABASE_PUBLISHABLE_KEY, "Content-Type": "application/json"},
+                json={"email": email, "password": current_password},
+                timeout=(5, 12),
+            )
+            nonce_future = pool.submit(_AUTH_HTTP.get, url, headers=headers, timeout=(5, 12))
+            vr = verify_future.result()
+            gr = nonce_future.result()
         if vr.status_code != 200:
             return False, "当前密码不正确"
 
-        # 2) 更新密码（兼容 Supabase 的 Secure password change nonce 要求）
-        url = f"{SUPABASE_URL}/auth/v1/user"
-        gr = requests.get(url, headers=headers, timeout=20)
+        # 更新密码（兼容 Supabase 的 Secure password change nonce 要求）
+        report(60, "当前密码验证通过，正在设置新密码…")
         nonce = None
         if gr.status_code == 200:
             try:
@@ -2729,8 +2750,9 @@ def change_password(current_password: str, new_password: str) -> tuple:
         body = {"password": new_password}
         if nonce:
             body["nonce"] = nonce
-        resp = requests.put(url, headers=headers, json=body, timeout=20)
+        resp = _AUTH_HTTP.put(url, headers=headers, json=body, timeout=(5, 12))
         if resp.status_code in (200, 204):
+            report(100, "密码修改完成")
             return True, "密码修改成功，下次登录请使用新密码"
         try:
             err = resp.json()
@@ -2742,7 +2764,7 @@ def change_password(current_password: str, new_password: str) -> tuple:
         return False, f"修改密码失败: {str(e)}"
 
 
-def request_password_reset(email: str) -> tuple:
+def request_password_reset(email: str, progress=None) -> tuple:
     """
     忘记密码：通过 Supabase Auth 发送密码重置邮件
     返回: (success, message)
@@ -2751,13 +2773,18 @@ def request_password_reset(email: str) -> tuple:
     if not email or "@" not in email:
         return False, "请输入有效的注册邮箱"
     try:
-        resp = requests.post(
+        if progress:
+            progress(20, "正在连接邮件服务…")
+            progress(65, "正在生成并发送重置邮件，请耐心等待…")
+        resp = _AUTH_HTTP.post(
             f"{SUPABASE_URL}/auth/v1/recover",
             headers={"apikey": SUPABASE_PUBLISHABLE_KEY, "Content-Type": "application/json"},
             json={"email": email, "redirect_to": "https://stock-quant-strategy.streamlit.app/"},
             timeout=(5, 25),
         )
         if resp.status_code in (200, 204):
+            if progress:
+                progress(100, "重置邮件已提交发送")
             return True, "重置密码邮件已发送，请查收邮箱（含垃圾邮件）并按邮件链接设置新密码"
         try:
             err = resp.json()
@@ -3681,30 +3708,60 @@ def _apply_sign_in(user_id, user_email, access_token, refresh_token, action_hint
     st.rerun()
 
 
+def _auth_submit_button(label: str, key: str):
+    """提交按钮在处理期间禁用，避免用户连续点击重复请求。"""
+    busy_key = f"_auth_busy_{key}"
+    def mark_busy():
+        st.session_state[busy_key] = True
+    clicked = st.button(
+        label,
+        type="primary",
+        use_container_width=True,
+        disabled=bool(st.session_state.get(busy_key)),
+        on_click=mark_busy,
+        key=f"_auth_btn_{key}",
+    )
+    return clicked, busy_key
+
+
+def _auth_progress_ui(title: str):
+    """登录/改密使用普通按钮，确保进度条和状态在请求期间实时显示。"""
+    bar = st.progress(0, text=title)
+    status = st.status(title, expanded=True)
+    def update(percent, label):
+        bar.progress(percent, text=label)
+        status.update(label=label)
+    return status, update
+
+
 @st.dialog("🔑 修改密码")
 def _open_change_password_dialog():
     """已登录用户自助修改密码"""
     st.caption(f"当前账号：{st.session_state.get('user_email', '')}")
-    st.caption("提交后请等待处理完成，不要重复点击。")
-    with st.form("change_password_form", border=False):
-        cur = st.text_input("当前密码", type="password", key="chg_pwd_cur")
-        new = st.text_input("新密码（至少 6 位）", type="password", key="chg_pwd_new")
-        confirm = st.text_input("确认新密码", type="password", key="chg_pwd_confirm")
-        submitted = st.form_submit_button("确认修改", type="primary", use_container_width=True)
-        if submitted:
-            if not cur or not new:
-                st.warning("请填写当前密码与新密码")
-            elif new != confirm:
-                st.warning("两次输入的新密码不一致")
-            elif len(new) < 6:
-                st.warning("新密码长度至少 6 位")
+    st.caption("进度条会显示当前处理步骤，请等待完成，不要重复点击。")
+    cur = st.text_input("当前密码", type="password", key="chg_pwd_cur")
+    new = st.text_input("新密码（至少 6 位）", type="password", key="chg_pwd_new")
+    confirm = st.text_input("确认新密码", type="password", key="chg_pwd_confirm")
+    submitted, busy_key = _auth_submit_button("确认修改", "change_password")
+    if submitted or st.session_state.get(busy_key):
+        if not cur or not new:
+            st.session_state[busy_key] = False
+            st.warning("请填写当前密码与新密码")
+        elif new != confirm:
+            st.session_state[busy_key] = False
+            st.warning("两次输入的新密码不一致")
+        elif len(new) < 6:
+            st.session_state[busy_key] = False
+            st.warning("新密码长度至少 6 位")
+        else:
+            status, update = _auth_progress_ui("正在修改密码…")
+            ok, msg = change_password(cur, new, progress=update)
+            st.session_state[busy_key] = False
+            status.update(state="complete" if ok else "error", label="修改完成" if ok else "修改未完成")
+            if ok:
+                st.success(msg)
             else:
-                with st.spinner("正在修改密码..."):
-                    ok, msg = change_password(cur, new)
-                if ok:
-                    st.success(msg)
-                else:
-                    st.error(msg)
+                st.error(msg)
 
 
 @st.dialog("🔑 忘记密码")
@@ -3712,17 +3769,17 @@ def _open_forgot_password_dialog():
     """未登录用户通过邮箱接收重置密码链接"""
     st.caption("输入注册邮箱，系统会发送一封重置密码邮件；按邮件内链接设置新密码后即可登录。")
     st.caption("邮件服务通常几秒内响应，慢时可能需要 20–30 秒。提交后请等待，不要连续点击。")
-    with st.form("forgot_password_form", border=False):
-        email = st.text_input("注册邮箱", key="forgot_pwd_email")
-        submitted = st.form_submit_button("发送重置邮件", type="primary", use_container_width=True)
-        if submitted:
-            st.toast("正在发送重置邮件，请勿重复点击…", icon="⏳")
-            with st.spinner("正在发送，请勿重复点击..."):
-                ok, msg = request_password_reset(email)
-            if ok:
-                st.success(msg)
-            else:
-                st.error(msg)
+    email = st.text_input("注册邮箱", key="forgot_pwd_email")
+    submitted, busy_key = _auth_submit_button("发送重置邮件", "forgot_dialog")
+    if submitted or st.session_state.get(busy_key):
+        status, update = _auth_progress_ui("正在发送重置邮件…")
+        ok, msg = request_password_reset(email, progress=update)
+        st.session_state[busy_key] = False
+        status.update(state="complete" if ok else "error", label="邮件已发送" if ok else "发送未完成")
+        if ok:
+            st.success(msg)
+        else:
+            st.error(msg)
     st.caption(f"若邮件未收到（含垃圾邮件），请联系管理员：{ADMIN_EMAIL}")
 
 
@@ -3734,21 +3791,22 @@ def _open_login_dialog(action_hint: str = ""):
     st.caption("提交后请等待验证完成，不要重复点击。")
     tab_login, tab_reg, tab_forgot = st.tabs([t()["login_btn"], t()["register"], "忘记密码"])
     with tab_login:
-        with st.form("dlg_login_form", border=False):
-            email = st.text_input(t()["email"], key="dlg_login_email")
-            password = st.text_input(t()["password"], type="password", key="dlg_login_pwd")
-            submitted = st.form_submit_button(t()["login_btn"], type="primary", use_container_width=True)
-            if submitted:
-                if not email or not password:
-                    st.warning("请填写邮箱和密码")
+        email = st.text_input(t()["email"], key="dlg_login_email")
+        password = st.text_input(t()["password"], type="password", key="dlg_login_pwd")
+        submitted, busy_key = _auth_submit_button(t()["login_btn"], "dialog_login")
+        if submitted or st.session_state.get(busy_key):
+            if not email or not password:
+                st.session_state[busy_key] = False
+                st.warning("请填写邮箱和密码")
+            else:
+                status, update = _auth_progress_ui("正在登录…")
+                success, msg, user_id, user_email, access_token, refresh_token = sign_in(email, password, progress=update)
+                st.session_state[busy_key] = False
+                status.update(state="complete" if success else "error", label="登录成功" if success else "登录未完成")
+                if success:
+                    _apply_sign_in(user_id, user_email, access_token, refresh_token, action_hint)
                 else:
-                    st.toast("正在验证账号，请勿重复点击…", icon="⏳")
-                    with st.spinner("正在安全验证，请勿重复点击..."):
-                        success, msg, user_id, user_email, access_token, refresh_token = sign_in(email, password)
-                        if success:
-                            _apply_sign_in(user_id, user_email, access_token, refresh_token, action_hint)
-                        else:
-                            st.error(msg)
+                    st.error(msg)
     with tab_reg:
         with st.form("dlg_register_form", border=False):
             email = st.text_input(t()["email"], key="dlg_reg_email")
@@ -3771,16 +3829,17 @@ def _open_login_dialog(action_hint: str = ""):
                             st.error(msg)
     with tab_forgot:
         st.caption("输入注册邮箱，系统会发送重置密码邮件；按邮件内链接设置新密码。")
-        with st.form("dlg_forgot_form", border=False):
-            email = st.text_input(t()["email"], key="dlg_forgot_email")
-            submitted = st.form_submit_button("发送重置邮件", type="primary", use_container_width=True)
-            if submitted:
-                with st.spinner("正在发送..."):
-                    ok, msg = request_password_reset(email)
-                if ok:
-                    st.success(msg)
-                else:
-                    st.error(msg)
+        email = st.text_input(t()["email"], key="dlg_forgot_email")
+        submitted, busy_key = _auth_submit_button("发送重置邮件", "forgot_tab")
+        if submitted or st.session_state.get(busy_key):
+            status, update = _auth_progress_ui("正在发送重置邮件…")
+            ok, msg = request_password_reset(email, progress=update)
+            st.session_state[busy_key] = False
+            status.update(state="complete" if ok else "error", label="邮件已发送" if ok else "发送未完成")
+            if ok:
+                st.success(msg)
+            else:
+                st.error(msg)
         st.caption(f"若邮件未收到（含垃圾邮件），请联系管理员：{ADMIN_EMAIL}")
 
 
@@ -3814,29 +3873,22 @@ def render_login_form():
         st.markdown(f"<h1 style='text-align: center;'>{t()['app_title']}</h1>", unsafe_allow_html=True)
         st.caption("登录验证通常几秒内完成；提交后请等待，不要重复点击。")
         
-        with st.form("login_form", border=True):
-            email = st.text_input(t()["email"], key="login_email")
-            password = st.text_input(t()["password"], type="password", key="login_password")
-            submitted = st.form_submit_button(t()["login_btn"], type="primary", use_container_width=True)
-            
-            if submitted:
-                if not email or not password:
-                    st.warning("请填写邮箱和密码")
+        email = st.text_input(t()["email"], key="login_email")
+        password = st.text_input(t()["password"], type="password", key="login_password")
+        submitted, busy_key = _auth_submit_button(t()["login_btn"], "main_login")
+        if submitted or st.session_state.get(busy_key):
+            if not email or not password:
+                st.session_state[busy_key] = False
+                st.warning("请填写邮箱和密码")
+            else:
+                status, update = _auth_progress_ui("正在登录…")
+                success, msg, user_id, user_email, access_token, refresh_token = sign_in(email, password, progress=update)
+                st.session_state[busy_key] = False
+                status.update(state="complete" if success else "error", label="登录成功" if success else "登录未完成")
+                if success:
+                    _apply_sign_in(user_id, user_email, access_token, refresh_token)
                 else:
-                    st.toast("正在验证账号，请勿重复点击…", icon="⏳")
-                    with st.spinner("正在安全验证，请勿重复点击..."):
-                        success, msg, user_id, user_email, access_token, refresh_token = sign_in(email, password)
-                        if success:
-                            st.session_state.authenticated = True
-                            st.session_state.user_id = user_id
-                            st.session_state.user_email = user_email                            
-                            st.session_state.access_token = access_token
-                            st.session_state.refresh_token = refresh_token
-                            st.session_state.token_expiry = time.time() + 3600
-                            st.session_state.show_paywall = False
-                            st.rerun()
-                        else:
-                            st.error(msg)
+                    st.error(msg)
         
         col1, col2 = st.columns(2)
         with col1:
