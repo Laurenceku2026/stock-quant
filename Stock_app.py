@@ -6549,15 +6549,15 @@ STRATEGY_DEFAULTS = {
 
 
 def _fmt_sim_date(v):
-    """把 20261228 或 20261228 09:31:25 统一显示为带日期的中文可读格式"""
+    """把 20261228 / 20261228 09:30 / 20261228 盘中 / 2026-12-28 09:31:25 统一显示为可读格式"""
     s = str(v or "").strip()
     if not s:
         return "-"
     if len(s) == 8 and s.isdigit():
         return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
-    if len(s) >= 14 and s[:8].isdigit() and s[8] == " ":
-        return f"{s[:4]}-{s[4:6]}-{s[6:8]} {s[9:19]}"
-    return s[11:19] if len(s) > 19 else s
+    if len(s) > 9 and s[:8].isdigit() and s[8] == " ":
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]} {s[9:].strip()}"
+    return s
 
 
 def _format_sim_table(rows, kind="positions"):
@@ -7304,39 +7304,42 @@ def _render_profile_bar(market):
     applied_at = str(saved.get("_profile_applied_at") or "")
     accepted = str(report.get("recommendation") or "") == "apply"
 
-    if is_opt:
-        st.success(f"✨ 当前策略方案：**已应用优化参数**（{applied_at}）｜保存于你的账号，仅对自己生效")
-    else:
-        st.caption("🧩 当前策略方案：**系统预设**（严格 6 条 AND · 解禁 30 天）｜可一键应用优化参数，仅保存到你自己账号")
+    with st.container(border=True):
+        st.markdown("**🧪 策略方案（个人独立保存，不影响其他用户）**")
+        if is_opt:
+            st.success(f"当前：**已应用优化参数**（{applied_at}）")
+        else:
+            st.caption("当前：**系统预设** —— 严格 6 条 AND + 解禁 30 天（未应用优化参数）")
 
-    if not report or not opt:
-        st.caption("尚未生成离线优化报告（scripts/optimizer_report.json），暂只能使用系统预设。")
-        return
+        if not report or not opt:
+            st.caption("⚠️ 未读取到离线优化报告 scripts/optimizer_report.json，暂只能使用系统预设。")
 
-    c1, c2, c3 = st.columns([1.15, 1.25, 3.6], vertical_alignment="center")
-    with c1:
-        apply_clicked = guard_button("✨ 应用优化参数", key=f"prof_apply_{market}", use_container_width=True)
-    with c2:
-        reset_clicked = guard_button("↩️ 重置为系统预设", key=f"prof_reset_{market}",
-                                     disabled=not user_id, use_container_width=True)
-    with c3:
-        diff = " · ".join(f"{lbl} {fmt.format(opt[k])}" for k, (lbl, fmt) in (
-            ("j_threshold", ("J上限", "{:.0f}")),
-            ("sell_high_open_1_pct", ("高开卖①%", "{:.1f}")),
-            ("sell_high_open_2_pct", ("高开卖②%", "{:.1f}")),
-            ("breakout_pct", ("突破阈值%", "{:.1f}")),
-            ("max_3day_gain", ("3日涨幅≤%", "{:.1f}")),
-            ("max_day_gain", ("当日涨幅≤%", "{:.1f}")),
-        ) if k in opt)
-        test = ((report.get("optimized") or {}).get("test") or {})
-        st.caption(
-            f"优化器报告（{report.get('generated_at', '-')[:16].replace('T', ' ')}）：{diff} ｜ "
-            f"样本外 {test.get('ret', 0):+.2f}%（{test.get('trades', 0)} 笔）｜ "
-            + ("✅ 已通过样本外验收" if accepted else "⚠️ 样本外未通过验收，应用后仅作观察，不建议作为默认")
-        )
-        st.caption("应用后对「用户选股 / 实时模拟盘 / 历史回溯」同时生效（同一套策略参数）；实时模拟盘在下一次盘中扫描起按新参数执行。")
+        c1, c2, c3 = st.columns([1.15, 1.25, 3.6], vertical_alignment="center")
+        with c1:
+            apply_clicked = guard_button("✨ 应用优化参数", key=f"prof_apply_{market}",
+                                         disabled=not opt, use_container_width=True)
+        with c2:
+            reset_clicked = guard_button("↩️ 重置为系统预设", key=f"prof_reset_{market}",
+                                         disabled=not user_id, use_container_width=True)
+        with c3:
+            if opt:
+                diff = " · ".join(f"{lbl} {fmt.format(opt[k])}" for k, (lbl, fmt) in (
+                    ("j_threshold", ("J上限", "{:.0f}")),
+                    ("sell_high_open_1_pct", ("高开卖①%", "{:.1f}")),
+                    ("sell_high_open_2_pct", ("高开卖②%", "{:.1f}")),
+                    ("breakout_pct", ("突破阈值%", "{:.1f}")),
+                    ("max_3day_gain", ("3日涨幅≤%", "{:.1f}")),
+                    ("max_day_gain", ("当日涨幅≤%", "{:.1f}")),
+                ) if k in opt)
+                test = ((report.get("optimized") or {}).get("test") or {})
+                st.caption(
+                    f"优化器报告（{str(report.get('generated_at') or '-')[:16].replace('T', ' ')}）：{diff} ｜ "
+                    f"样本外 {test.get('ret', 0):+.2f}%（{test.get('trades', 0)} 笔）｜ "
+                    + ("✅ 已通过样本外验收" if accepted else "⚠️ 样本外未通过验收，应用后仅作观察，不建议作为默认")
+                )
+            st.caption("应用后对「用户选股 / 实时模拟盘 / 历史回溯」同时生效；实时模拟盘在下一次盘中扫描起按新参数执行。")
 
-    if apply_clicked:
+    if apply_clicked and opt:
         if not user_id:
             st.warning("请先登录后再保存到个人账号")
         else:
@@ -7689,12 +7692,23 @@ def render_backtest_sim():
     sub_pos, sub_log = st.tabs(["📌 当前持仓", "📋 交易明细"])
     with sub_pos:
         if res["positions"]:
-            st.dataframe(pd.DataFrame(res["positions"]), use_container_width=True, hide_index=True)
+            pos_df = pd.DataFrame(res["positions"])
+            if "买入时间" in pos_df.columns:
+                pos_df["买入时间"] = pos_df["买入时间"].map(_fmt_sim_date)
+            st.dataframe(pos_df, use_container_width=True, hide_index=True)
         else:
             st.info("当前空仓")
     with sub_log:
         if res["trade_log"]:
-            st.dataframe(pd.DataFrame(res["trade_log"]), use_container_width=True, hide_index=True)
+            log_df = pd.DataFrame(res["trade_log"])
+            for _c in ("买入时间", "卖出时间"):
+                if _c in log_df.columns:
+                    log_df[_c] = log_df[_c].map(_fmt_sim_date)
+            # 列顺序：代码/名称在前，时间带具体时点（09:30 开盘 / 15:00 收盘 / 盘中触发），与实时模拟盘成交表口径一致
+            _order = ["代码", "名称", "方向", "买入时间", "卖出时间", "股数",
+                      "买入价", "卖出价", "盈亏", "盈亏%", "持有天数", "原因"]
+            _cols = [_c for _c in _order if _c in log_df.columns] + [_c for _c in log_df.columns if _c not in _order]
+            st.dataframe(log_df[_cols], use_container_width=True, hide_index=True)
         else:
             st.info("模拟区间内尚无成交记录")
     st.caption("⚠️ 交易明细含买入/卖出方向；日线数据不含盘中分时均价与封单，高开/滞涨/J回落等卖点按日线可观测字段近似，退潮期与封板盘口过滤以实时监控为准。模拟结果仅供策略研究参考，不构成投资建议。")

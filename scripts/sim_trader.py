@@ -220,16 +220,21 @@ def run_simulation(
             vol_ratio = (b["vol"] / avg_vol) if avg_vol > 0 else 0
             reason = None
             raw_price = None
+            exec_time = "15:00"  # 默认按收盘价成交（不涨停/滞涨/J回落/到期等），时间标 15:00
             if short_rules:
                 if open_gap >= ho1:
                     reason, raw_price = f"高开≥{ho1:.0f}%分两笔卖", b["open"]
+                    exec_time = "09:30"
                 elif ho2 <= open_gap < ho1 and b["close"] < b["open"]:
                     reason, raw_price = f"高开{ho2:.0f}%-{ho1:.0f}%站不稳均价线", b["close"]
             if reason is None:
                 if b["low"] <= buy_price * (1 - stop_loss_pct):
                     reason, raw_price = "止损", min(b["open"], buy_price * (1 - stop_loss_pct))
+                    # 开盘即跌破止损按开盘价成交(09:30)，否则为盘中触及止损价（日线无法确定具体时点）
+                    exec_time = "09:30" if b["open"] <= buy_price * (1 - stop_loss_pct) else "盘中"
                 elif b["high"] >= buy_price * (1 + take_profit_pct):
                     reason, raw_price = "止盈", max(b["open"], buy_price * (1 + take_profit_pct))
+                    exec_time = "09:30" if b["open"] >= buy_price * (1 + take_profit_pct) else "盘中"
             if reason is None and short_rules:
                 hs_est = float(b.get("turnover_rate") or 0)
                 if hs_est > hs_th and day_pct < stall_pct:
@@ -253,8 +258,9 @@ def run_simulation(
             fee = _sell_cost(amount, p)
             cash += amount - fee
             pnl = (sell_price - buy_price) * pos["shares"] - fee - pos["buy_fee"]
+            buy_time_txt = f"{pos['buy_date']} {pos.get('buy_time', '09:30')}"
             trade_log.append({
-                "方向": "SELL", "买入时间": pos["buy_date"], "卖出时间": d,
+                "方向": "SELL", "买入时间": buy_time_txt, "卖出时间": f"{d} {exec_time}",
                 "代码": code, "名称": pos["name"], "股数": pos["shares"],
                 "买入价": round(buy_price, 2), "卖出价": round(sell_price, 2),
                 "盈亏": round(pnl, 2),
@@ -317,13 +323,14 @@ def run_simulation(
                 amount = buy_price * shares
                 fee = _buy_commission(amount, p)
             cash -= amount + fee
+            buy_time = "09:30" if p["buy_on"] == "next_open" else "15:00"
             positions.append({
                 "code": code, "name": sig["name"], "shares": shares,
                 "buy_price": buy_price, "buy_fee": fee,
-                "buy_date": d, "buy_idx": day_idx, "source": sig["source"],
+                "buy_date": d, "buy_time": buy_time, "buy_idx": day_idx, "source": sig["source"],
             })
             trade_log.append({
-                "方向": "BUY", "买入时间": d, "卖出时间": "",
+                "方向": "BUY", "买入时间": f"{d} {buy_time}", "卖出时间": "",
                 "代码": code, "名称": sig["name"], "股数": shares,
                 "买入价": round(buy_price, 2), "卖出价": "",
                 "盈亏": "", "盈亏%": "", "持有天数": "",
@@ -355,7 +362,7 @@ def run_simulation(
             "买入价": round(pos["buy_price"], 2), "现价": round(last_price, 2),
             "浮动盈亏": round(pnl, 2),
             "浮动%": round(pnl / (pos["buy_price"] * pos["shares"]) * 100, 2),
-            "买入时间": pos["buy_date"],
+            "买入时间": f"{pos['buy_date']} {pos.get('buy_time', '09:30')}",
             "持有天数": len(sim_date_list) - 1 - pos["buy_idx"],
             "来源": pos["source"],
         })
