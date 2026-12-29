@@ -1,0 +1,439 @@
+{
+ "generated_at": "2026-12-29T21:56:41",
+ "engine": "scripts/param_optimizer_global.py",
+ "market": "美股",
+ "method": "逐组坐标下降（4 组执行参数）+ 邻域平滑选型 + 样本外单次验收 + 成本加压（东财日线缓存）",
+ "data": {
+  "start": "20260129",
+  "end": "20261228",
+  "days": 230,
+  "train": [
+   "2026-01-29",
+   "2026-09-08",
+   153
+  ],
+  "test": [
+   "2026-09-09",
+   "2026-12-28",
+   77
+  ],
+  "pool": 70,
+  "caveat": "候选池=builtin_liquid_list（固定池，非逐日 point-in-time）；历史日线来自 Yahoo Finance，无涨跌停/解禁口径，按严格 6 条 AND 基线"
+ },
+ "baseline_params": {
+  "j_threshold": 80,
+  "sell_high_open_1_pct": 5.0,
+  "sell_high_open_2_pct": 2.0,
+  "breakout_pct": 3.0,
+  "max_3day_gain": 7.0,
+  "max_day_gain": 3.0
+ },
+ "optimized_params": {
+  "j_threshold": 70,
+  "sell_high_open_1_pct": 7.0,
+  "sell_high_open_2_pct": 4.0,
+  "breakout_pct": 3.0,
+  "max_3day_gain": 7.0,
+  "max_day_gain": 3.0
+ },
+ "baseline": {
+  "train": {
+   "ret": -0.1,
+   "trades": 88,
+   "win": 59.1,
+   "dd": 7.38,
+   "sec": 14.6
+  },
+  "test": {
+   "ret": 4.63,
+   "trades": 30,
+   "win": 66.7,
+   "dd": 5.74,
+   "sec": 6.0
+  },
+  "full": {
+   "ret": -0.1,
+   "trades": 88,
+   "win": 59.1,
+   "dd": 7.38,
+   "sec": 13.2
+  },
+  "stress": {
+   "slip_0.2%": {
+    "ret": 3.46,
+    "trades": 30,
+    "win": 63.3,
+    "dd": 6.32,
+    "sec": 6.2
+   },
+   "slip_0.3%": {
+    "ret": 0.15,
+    "trades": 30,
+    "win": 60.0,
+    "dd": 6.86,
+    "sec": 6.2
+   }
+  }
+ },
+ "optimized": {
+  "train": {
+   "ret": -2.22,
+   "trades": 42,
+   "win": 42.9,
+   "dd": 9.91,
+   "sec": 14.7
+  },
+  "test": {
+   "ret": 4.4,
+   "trades": 12,
+   "win": 58.3,
+   "dd": 2.83,
+   "sec": 6.2
+  },
+  "full": {
+   "ret": -2.22,
+   "trades": 42,
+   "win": 42.9,
+   "dd": 9.91,
+   "sec": 14.4
+  },
+  "stress": {
+   "slip_0.2%": {
+    "ret": 3.9,
+    "trades": 12,
+    "win": 58.3,
+    "dd": 2.96,
+    "sec": 6.3
+   },
+   "slip_0.3%": {
+    "ret": 3.06,
+    "trades": 12,
+    "win": 58.3,
+    "dd": 3.13,
+    "sec": 6.0
+   }
+  }
+ },
+ "stages": [
+  {
+   "key": "j_threshold",
+   "label": "KDJ J 上限",
+   "rows": [
+    {
+     "value": 60,
+     "train": {
+      "ret": -2.79,
+      "trades": 21,
+      "win": 47.6,
+      "dd": 8.26,
+      "sec": 17.7
+     },
+     "smoothed": -6.548
+    },
+    {
+     "value": 70,
+     "train": {
+      "ret": -5.98,
+      "trades": 46,
+      "win": 47.8,
+      "dd": 9.04,
+      "sec": 15.8
+     },
+     "smoothed": -5.013
+    },
+    {
+     "value": 80,
+     "train": {
+      "ret": -0.1,
+      "trades": 88,
+      "win": 59.1,
+      "dd": 7.38,
+      "sec": 13.9
+     },
+     "smoothed": -8.33
+    },
+    {
+     "value": 90,
+     "train": {
+      "ret": -11.05,
+      "trades": 135,
+      "win": 51.1,
+      "dd": 15.02,
+      "sec": 14.8
+     },
+     "smoothed": -12.603
+    },
+    {
+     "value": 100,
+     "train": {
+      "ret": -16.14,
+      "trades": 202,
+      "win": 50.0,
+      "dd": 19.68,
+      "sec": 15.7
+     },
+     "smoothed": -17.933
+    }
+   ],
+   "selected": 70,
+   "raw_best": 80,
+   "note": "按邻域平滑分选型（非单点最高收益）"
+  },
+  {
+   "key": "sell_high_open",
+   "label": "高开卖出阈值(ho1,ho2)",
+   "rows": [
+    {
+     "value": [
+      3,
+      1
+     ],
+     "train": {
+      "ret": -7.5,
+      "trades": 47,
+      "win": 46.8,
+      "dd": 11.95,
+      "sec": 14.1
+     },
+     "smoothed": -10.381
+    },
+    {
+     "value": [
+      4,
+      2
+     ],
+     "train": {
+      "ret": -7.65,
+      "trades": 46,
+      "win": 47.8,
+      "dd": 10.5,
+      "sec": 13.8
+     },
+     "smoothed": -9.371
+    },
+    {
+     "value": [
+      5,
+      2
+     ],
+     "train": {
+      "ret": -5.98,
+      "trades": 46,
+      "win": 47.8,
+      "dd": 9.04,
+      "sec": 14.5
+     },
+     "smoothed": -9.238
+    },
+    {
+     "value": [
+      5,
+      3
+     ],
+     "train": {
+      "ret": -5.9,
+      "trades": 43,
+      "win": 44.2,
+      "dd": 10.33,
+      "sec": 14.0
+     },
+     "smoothed": -9.238
+    },
+    {
+     "value": [
+      6,
+      3
+     ],
+     "train": {
+      "ret": -7.16,
+      "trades": 43,
+      "win": 41.9,
+      "dd": 11.18,
+      "sec": 16.0
+     },
+     "smoothed": -7.844
+    },
+    {
+     "value": [
+      7,
+      4
+     ],
+     "train": {
+      "ret": -2.22,
+      "trades": 42,
+      "win": 42.9,
+      "dd": 9.91,
+      "sec": 13.8
+     },
+     "smoothed": -7.326
+    }
+   ],
+   "selected": [
+    7,
+    4
+   ],
+   "raw_best": [
+    7,
+    4
+   ],
+   "note": "按邻域平滑分选型（非单点最高收益）"
+  },
+  {
+   "key": "breakout_pct",
+   "label": "面临突破阈值%",
+   "rows": [
+    {
+     "value": 1.0,
+     "train": {
+      "ret": -3.37,
+      "trades": 39,
+      "win": 41.0,
+      "dd": 10.92,
+      "sec": 13.8
+     },
+     "smoothed": -6.26
+    },
+    {
+     "value": 2.0,
+     "train": {
+      "ret": -3.64,
+      "trades": 41,
+      "win": 41.5,
+      "dd": 11.12,
+      "sec": 16.2
+     },
+     "smoothed": -5.739
+    },
+    {
+     "value": 3.0,
+     "train": {
+      "ret": -2.22,
+      "trades": 42,
+      "win": 42.9,
+      "dd": 9.91,
+      "sec": 13.2
+     },
+     "smoothed": -5.559
+    },
+    {
+     "value": 5.0,
+     "train": {
+      "ret": -3.38,
+      "trades": 43,
+      "win": 41.9,
+      "dd": 10.86,
+      "sec": 15.1
+     },
+     "smoothed": -6.095
+    }
+   ],
+   "selected": 3.0,
+   "raw_best": 3.0,
+   "note": "按邻域平滑分选型（非单点最高收益）"
+  },
+  {
+   "key": "gain_pair",
+   "label": "前3日上限×当日上限",
+   "rows": [
+    {
+     "value": [
+      5,
+      2
+     ],
+     "train": {
+      "ret": -5.91,
+      "trades": 36,
+      "win": 41.7,
+      "dd": 9.69,
+      "sec": 14.6
+     },
+     "smoothed": -8.332
+    },
+    {
+     "value": [
+      7,
+      3
+     ],
+     "train": {
+      "ret": -2.22,
+      "trades": 42,
+      "win": 42.9,
+      "dd": 9.91,
+      "sec": 14.7
+     },
+     "smoothed": -4.697
+    },
+    {
+     "value": [
+      9,
+      3
+     ],
+     "train": {
+      "ret": -2.22,
+      "trades": 42,
+      "win": 42.9,
+      "dd": 9.91,
+      "sec": 14.8
+     },
+     "smoothed": -5.651
+    },
+    {
+     "value": [
+      9,
+      4
+     ],
+     "train": {
+      "ret": -3.79,
+      "trades": 43,
+      "win": 41.9,
+      "dd": 11.26,
+      "sec": 14.6
+     },
+     "smoothed": -5.651
+    }
+   ],
+   "selected": [
+    7,
+    3
+   ],
+   "raw_best": [
+    7,
+    3
+   ],
+   "note": "按邻域平滑分选型（非单点最高收益）"
+  }
+ ],
+ "acceptance": {
+  "passed": false,
+  "checks": [
+   {
+    "name": "样本外正收益",
+    "ok": true,
+    "detail": "样本外 +4.40%"
+   },
+   {
+    "name": "样本外笔数达标",
+    "ok": true,
+    "detail": "12 笔（要求 ≥4）"
+   },
+   {
+    "name": "样本外优于基线",
+    "ok": false,
+    "detail": "优化 +4.40% vs 基线 +4.63%"
+   },
+   {
+    "name": "全区间笔数≥15",
+    "ok": true,
+    "detail": "42 笔"
+   },
+   {
+    "name": "成本加压仍为正（滑点0.2%）",
+    "ok": true,
+    "detail": "+3.90%"
+   }
+  ]
+ },
+ "recommendation": "hold",
+ "hold_reason": "样本外未全部通过验收：数值不足以证明优于基线，建议保持系统预设",
+ "note": "不构成投资建议；仅为历史数据上的参数稳定性检验"
+}

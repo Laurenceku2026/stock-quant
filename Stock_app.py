@@ -6726,8 +6726,8 @@ def market_strategy_defaults(market="A股"):
     prof = mp.get_profile(market)
     d = dict(STRATEGY_DEFAULTS)
     d["market"] = market
-    if market != "A股":
-        d["strict_mode"] = False  # 港美股沿用既有默认口径，严格6条AND仅作为A股默认
+    # 三个市场统一默认严格 6 条 AND（港美股回测实测严格档远优于质量分档，且与 ECS 实时引擎默认口径一致）
+    d["strict_mode"] = True
     d["t_plus_1"] = prof["t_plus_1"]
     d["stamp_tax_rate"] = prof["stamp_tax_rate"]
     d["commission_rate"] = prof["commission_rate"]
@@ -7225,17 +7225,24 @@ def _sim_params_defaults(user_id, market="A股"):
 
 # ---- 策略方案：离线优化参数 → 用户本人一键应用 / 重置（按 user_id 隔离） ----
 
-OPTIMIZER_REPORT_PATH = _os.path.join(_SCRIPTS_DIR, "optimizer_report.json")
+OPTIMIZER_REPORT_PATH = _os.path.join(_SCRIPTS_DIR, "optimizer_report.json")  # A股（兼容旧路径）
+# 优化报告按市场分开存放：A股 / 港股 / 美股 各跑各的，互不套用
+OPTIMIZER_REPORT_PATHS = {
+    "A股": OPTIMIZER_REPORT_PATH,
+    "港股": _os.path.join(_SCRIPTS_DIR, "optimizer_report_hk.json"),
+    "美股": _os.path.join(_SCRIPTS_DIR, "optimizer_report_us.json"),
+}
 _OPTIMIZED_FIELDS = ("j_threshold", "sell_high_open_1_pct", "sell_high_open_2_pct",
                      "breakout_pct", "max_3day_gain", "max_day_gain")
 
 
-def load_optimizer_report():
-    """读取离线优化器报告 scripts/optimizer_report.json；文件不存在/损坏返回 {}"""
+def load_optimizer_report(market="A股"):
+    """读取指定市场的离线优化器报告；该市场未跑过/文件损坏返回 {}（不做跨市场兜底，避免把A股参数套到港美股）"""
+    path = OPTIMIZER_REPORT_PATHS.get(market) or OPTIMIZER_REPORT_PATH
     try:
-        with open(OPTIMIZER_REPORT_PATH, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
+        return data if isinstance(data, dict) and data.get("market", market) == market else {}
     except Exception:
         return {}
 
@@ -7306,27 +7313,32 @@ def _sync_session_cfgs(market, params):
 def _render_profile_bar(market):
     """策略方案条：应用离线优化参数 / 重置回系统预设（仅作用于当前登录用户本人）"""
     user_id = st.session_state.get("user_id")
-    report = load_optimizer_report()
+    report = load_optimizer_report(market)
     opt = {k: v for k, v in (report.get("optimized_params") or {}).items() if k in _OPTIMIZED_FIELDS}
     saved = _user_strategy_profile(user_id, market) if user_id else {}
-    is_opt = saved.get("_profile_source") == "optimized" and bool(opt)
+    is_opt = saved.get("_profile_source") == "optimized"
     applied_at = str(saved.get("_profile_applied_at") or "")
     accepted = str(report.get("recommendation") or "") == "apply"
 
     with st.container(border=True):
-        st.markdown("**🧪 策略方案（个人独立保存，不影响其他用户）**")
+        st.markdown(f"**🧪 策略方案 · {market}（按市场分开保存，个人独立，不影响其他用户）**")
+        base_desc = ("严格 6 条 AND + 解禁 30 天" if market == "A股" else "严格 6 条 AND + 港美股费率/无涨跌停口径")
         if is_opt:
-            st.success(f"当前：**已应用优化参数**（{applied_at}）")
+            st.success(f"当前：**已应用 {market} 优化参数**（{applied_at}）")
         else:
-            st.caption("当前：**系统预设** —— 严格 6 条 AND + 解禁 30 天（未应用优化参数）")
+            st.caption(f"当前：**{market} 系统预设** —— {base_desc}（未应用优化参数）")
 
         if not report or not opt:
-            st.caption("⚠️ 未读取到离线优化报告 scripts/optimizer_report.json，暂只能使用系统预设。")
+            _fn = _os.path.basename(OPTIMIZER_REPORT_PATHS.get(market, OPTIMIZER_REPORT_PATH))
+            st.caption(f"⚠️ 未读取到 {market} 的离线优化报告（{_fn}），暂只能使用系统预设；"
+                       f"可在命令行运行该市场的优化器后刷新。")
 
+        can_apply = bool(opt) and accepted
         c1, c2, c3 = st.columns([1.15, 1.25, 3.6], vertical_alignment="center")
         with c1:
-            apply_clicked = guard_button("✨ 应用优化参数", key=f"prof_apply_{market}",
-                                         disabled=not opt, use_container_width=True)
+            apply_clicked = guard_button("✨ 应用优化参数" if (can_apply or not opt) else "✨ 应用优化参数（未通过验收）",
+                                         key=f"prof_apply_{market}",
+                                         disabled=not can_apply, use_container_width=True)
         with c2:
             reset_clicked = guard_button("↩️ 重置为系统预设", key=f"prof_reset_{market}",
                                          disabled=not user_id, use_container_width=True)
@@ -7342,13 +7354,19 @@ def _render_profile_bar(market):
                 ) if k in opt)
                 test = ((report.get("optimized") or {}).get("test") or {})
                 st.caption(
-                    f"优化器报告（{str(report.get('generated_at') or '-')[:16].replace('T', ' ')}）：{diff} ｜ "
+                    f"{market} 优化器报告（{str(report.get('generated_at') or '-')[:16].replace('T', ' ')}）：{diff} ｜ "
                     f"样本外 {test.get('ret', 0):+.2f}%（{test.get('trades', 0)} 笔）｜ "
-                    + ("✅ 已通过样本外验收" if accepted else "⚠️ 样本外未通过验收，应用后仅作观察，不建议作为默认")
+                    + ("✅ 已通过样本外验收，可应用" if accepted else
+                       "⚠️ 样本外未全部通过验收（" + "；".join(
+                           f"{c['name']}：{c['detail']}" for c in ((report.get('acceptance') or {}).get('checks') or []) if not c.get('ok')
+                       ) + "），已禁用应用，保持系统预设更稳")
                 )
-            st.caption("应用后对「用户选股 / 实时模拟盘 / 历史回溯」同时生效；实时模拟盘在下一次盘中扫描起按新参数执行。")
+            st.caption(f"应用后仅对 {market} 的「用户选股 / 实时模拟盘 / 历史回溯 / 实操信号」生效；"
+                       f"实时模拟盘在下一次盘中扫描起按新参数执行；其他市场与其他用户不受影响。"
+                       f"以上参数为离线预计算（固定区间，见报告时间），按钮只负责应用、不会现场重跑优化；"
+                       f"要按最新行情重算需在服务器运行 {'scripts/param_optimizer.py' if market == 'A股' else 'scripts/param_optimizer_global.py --market ' + market}。")
 
-    if apply_clicked and opt:
+    if apply_clicked and opt and accepted:
         if not user_id:
             st.warning("请先登录后再保存到个人账号")
         else:

@@ -354,7 +354,7 @@ def screen_global_market(market, *, hot_days=3, topn=15, max_members=30,
     }
 
 
-def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None, progress=None):
+def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None, progress=None, preloaded=None):
     """
     港美股历史回溯模拟（与用户选股/实操信号/实时模拟盘共用同一套主线与短线规则）
     - T-1 收盘出信号，次日开盘买入；T+0、无涨跌停、按市场费率与股数单位
@@ -385,34 +385,47 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None, pro
     lookback = min(2500, max(year_ma + 20, 280) + end_offset + 30)
     allowed = set(str(x) for x in (allowed_codes or []))
 
-    _report(3, f"正在获取 {market} 候选池（涨幅/成交额榜 + 热点成分）…")
-    quotes = {}
-    for by in ("pct", "amount"):
-        for r in em_rank(market, by, limit=100):
-            quotes.setdefault(r["code"], r)
-    for c, info in (hot_members or {}).items():
-        quotes.setdefault(c, {"code": c, "name": info.get("name") or c, "amount": p["min_turnover"]})
-    if cfg.get("mainline_only", True) and allowed:
-        quotes = {c: q for c, q in quotes.items() if c in allowed}
-    ordered = sorted(quotes.values(), key=lambda q: q.get("amount", 0), reverse=True)[:60]
-    if not ordered:
-        return {"error": f"{market}候选池为空，请确认主线快照或放宽条件"}
+    _pre = preloaded or {}
+    if _pre.get("quotes") and _pre.get("bars_map"):
+        # 离线优化器使用预先缓存好的候选池与日线，避免重复请求东财
+        quotes = {q["code"]: q for q in _pre["quotes"]}
+        if cfg.get("mainline_only", True) and allowed:
+            quotes = {c: q for c, q in quotes.items() if c in allowed}
+        ordered = sorted(quotes.values(), key=lambda q: q.get("amount", 0), reverse=True)[:60]
+        bars_map = {q["code"]: _pre["bars_map"][q["code"]] for q in ordered
+                    if q["code"] in _pre["bars_map"]}
+    else:
+        _report(3, f"正在获取 {market} 候选池（涨幅/成交额榜 + 热点成分）…")
+        quotes = {}
+        for by in ("pct", "amount"):
+            for r in em_rank(market, by, limit=100):
+                quotes.setdefault(r["code"], r)
+        for c, info in (hot_members or {}).items():
+            quotes.setdefault(c, {"code": c, "name": info.get("name") or c, "amount": p["min_turnover"]})
+        if cfg.get("mainline_only", True) and allowed:
+            quotes = {c: q for c, q in quotes.items() if c in allowed}
+        ordered = sorted(quotes.values(), key=lambda q: q.get("amount", 0), reverse=True)[:60]
+        if not ordered:
+            return {"error": f"{market}候选池为空，请确认主线快照或放宽条件"}
 
-    _report(12, f"正在并发拉取 {len(ordered)} 只候选股近 {lookback} 日线（最耗时的一步）…")
-    bars_map = {}
-    with __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=8) as ex:
-        for q, bars in zip(ordered, ex.map(lambda x: em_kline(x["code"], days=lookback), ordered)):
-            if bars:
-                bars_map[q["code"]] = bars
-    if not bars_map:
+        _report(12, f"正在并发拉取 {len(ordered)} 只候选股近 {lookback} 日线（最耗时的一步）…")
+        bars_map = {}
+        with __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=8) as ex:
+            for q, bars in zip(ordered, ex.map(lambda x: em_kline(x["code"], days=lookback), ordered)):
+                if bars:
+                    bars_map[q["code"]] = bars
+    if not ordered or not bars_map:
         return {"error": f"{market}日线数据获取失败"}
     dates = sorted({b["date"] for bars in bars_map.values() for b in bars})
     if len(dates) < year_ma + 5:
         return {"error": f"{market}历史交易日不足（{len(dates)}天），请降低年线天数"}
-    if end_date:
-        dates = [d for d in dates if d <= end_date]
-    if start_date:
-        dates = [d for d in dates if d >= start_date]
+    # 起止日期统一去掉分隔符后再比较（页面传 YYYYMMDD，东财日线为 YYYY-MM-DD）
+    _norm = lambda x: str(x or "").replace("-", "")
+    _start, _end = _norm(start_date), _norm(end_date)
+    if _end:
+        dates = [d for d in dates if _norm(d) <= _end]
+    if _start:
+        dates = [d for d in dates if _norm(d) >= _start]
     if len(dates) < 10:
         return {"error": f"{market}所选区间交易日不足（{len(dates)}天），请放宽起止日期"}
     trade_days = dates if (start_date or end_date) else dates[-(sim_days + 1):]
