@@ -6739,14 +6739,13 @@ def market_strategy_defaults(market="A股"):
         d["include_ma"] = False
         d["no_chase_zt"] = False
         d["risk_off"] = True
-    else:
-        # A股系统预设由后台月度评估/季度评审版本化更新；云端不可用时回退代码内置 baseline-v1
-        _preset = preset_store.load_current_preset(SUPABASE_URL, SUPABASE_SECRET_KEY)
-        for _k, _v in (_preset.get("params") or {}).items():
-            if _k in d and _k not in ("start_cash", "sim_days"):
-                d[_k] = _v
-        d["_preset_version"] = _preset.get("version", "baseline-v1")
-        d["_preset_updated_at"] = _preset.get("generated_at", "")
+    # 三个市场均由后台月度评估/季度评审版本化更新；云端不可用时回退对应市场 baseline-v1
+    _preset = preset_store.load_current_preset(SUPABASE_URL, SUPABASE_SECRET_KEY, market=market)
+    for _k, _v in (_preset.get("params") or {}).items():
+        if _k in d and _k not in ("start_cash", "sim_days"):
+            d[_k] = _v
+    d["_preset_version"] = _preset.get("version", "baseline-v1")
+    d["_preset_updated_at"] = _preset.get("generated_at", "")
     return d
 
 
@@ -6769,7 +6768,7 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
     k = lambda name: f"{prefix}_{mk}_{ver}_{name}"
     is_a = mk == "A股"
 
-    _render_profile_bar(mk)
+    _render_auto_profile_bar(mk)
 
     with st.expander(f"⚙️ 选股规则（严格 6 条 AND · {mk}，预设可改）", expanded=screen_expanded):
         st.caption("✅ 默认口径（已回测验证优于放松档）：**严格 6 条 AND 一票否决** —— 年线位置、主线题材、"
@@ -7326,8 +7325,76 @@ def _sync_session_cfgs(market, params):
             c.update({k: v for k, v in params.items() if k in c or k.startswith("_profile")})
 
 
+def _render_auto_profile_bar(market):
+    """自动预设状态条：后台达标后自动升级，不再提供手动应用按钮。"""
+    user_id = st.session_state.get("user_id")
+    preset = preset_store.load_current_preset(SUPABASE_URL, SUPABASE_SECRET_KEY, market=market)
+    saved = _user_strategy_profile(user_id, market) if user_id else {}
+    source = str(saved.get("_profile_source") or "")
+    preset_ver = str(preset.get("version") or "baseline-v1")
+    state_key = f"_active_preset_version_{market}"
+    prev_ver = st.session_state.get(state_key)
+    if prev_ver and prev_ver != preset_ver and source not in ("optimized", "custom"):
+        st.session_state[state_key] = preset_ver
+        _bump_cfg_version(market)
+        st.rerun()
+    st.session_state[state_key] = preset_ver
+
+    with st.container(border=True):
+        st.markdown(f"**🤖 自动策略预设 · {market}（按市场独立维护）**")
+        if source == "optimized":
+            st.info(f"当前：**{market} 旧版个人优化参数**（{saved.get('_profile_applied_at') or '-'}），不随自动预设更新。"
+                    f"如需跟随自动预设，请点击“重置为自动预设”。")
+        elif source == "custom":
+            st.info(f"当前：**{market} 个人自定义参数**，不随自动预设更新。"
+                    f"如需跟随自动预设，请点击“重置为自动预设”。")
+        else:
+            st.success(f"当前：**{market} 自动预设 {preset_ver}**，将随后台达标结果自动更新。")
+        st.caption("后台每月评估、每季度评审；只有连续两月通过验收且冷却期满才升级，未通过保持原预设。"
+                   "个人自定义方案不会被覆盖，起始资金与回测天数始终保留。")
+        c1, c2 = st.columns([1.4, 5.6], vertical_alignment="center")
+        with c1:
+            reset_clicked = guard_button("↩️ 重置为自动预设", key=f"prof_auto_reset_{market}",
+                                         disabled=not user_id or source not in ("optimized", "custom"),
+                                         use_container_width=True)
+        with c2:
+            st.caption(f"生效时间：{str(preset.get('effective_at') or preset.get('generated_at') or '-')[:19].replace('T', ' ')}"
+                       f" ｜ 变更原因：{preset.get('change_reason') or '基线预设'}")
+        if preset.get("history"):
+            with st.expander("🗂️ 自动预设版本记录", expanded=False):
+                rows = []
+                for h in list(preset.get("history") or [])[-12:]:
+                    p = h.get("params") or {}
+                    rows.append({
+                        "版本": h.get("version", ""),
+                        "生成时间": str(h.get("generated_at") or "")[:16].replace("T", " "),
+                        "上一版": h.get("previous_version", ""),
+                        "J上限": p.get("j_threshold", ""),
+                        "高开卖①/②": f"{p.get('sell_high_open_1_pct', '')}/{p.get('sell_high_open_2_pct', '')}",
+                        "突破%": p.get("breakout_pct", ""),
+                        "3日/当日涨幅": f"{p.get('max_3day_gain', '')}/{p.get('max_day_gain', '')}",
+                        "变更原因": h.get("change_reason", ""),
+                    })
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    if reset_clicked and user_id:
+        base = market_strategy_defaults(market)
+        if saved.get("start_cash") is not None:
+            base["start_cash"] = float(saved["start_cash"])
+        base.update({"market": market, "_profile_source": "baseline",
+                     "_profile_applied_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                     "_profile_report_at": ""})
+        ok, msg = _save_user_strategy_profile(user_id, market, base)
+        if ok:
+            _sync_session_cfgs(market, base)
+            _bump_cfg_version(market)
+            st.rerun()
+        else:
+            st.error(f"重置失败：{msg}")
+
+
 def _render_profile_bar(market):
-    """策略方案条：应用离线优化参数 / 重置回系统预设（仅作用于当前登录用户本人）"""
+    """旧版手动应用入口（已停用，保留函数避免历史引用报错）。"""
     user_id = st.session_state.get("user_id")
     report = load_optimizer_report(market)
     opt = {k: v for k, v in (report.get("optimized_params") or {}).items() if k in _OPTIMIZED_FIELDS}
@@ -7489,8 +7556,9 @@ def _sim_save_account(user_id, start_cash, params, enabled):
     payload = dict(params or {})
     if not payload.get("_profile_source"):
         # 新保存的参数若与当前系统预设一致，标记 baseline，之后可自动跟随版本升级；否则视为个人自定义
-        _preset = preset_store.load_current_preset(SUPABASE_URL, SUPABASE_SECRET_KEY)
-        payload["_profile_source"] = "baseline" if preset_store.is_baselike(payload, _preset) else "custom"
+        _preset = preset_store.load_current_preset(SUPABASE_URL, SUPABASE_SECRET_KEY, market=market)
+        payload["_profile_source"] = "baseline" if preset_store.is_baselike(
+            payload, preset_store.baseline_params(market)) else "custom"
     return _sim_sb_upsert("sim_accounts", {
         "user_id": _sim_uid(user_id, market), "start_cash": float(start_cash),
         "enabled": bool(enabled), "params": payload,

@@ -23,9 +23,29 @@ import urllib.error
 import urllib.request
 
 BUCKET = os.environ.get("PRESET_BUCKET", "stock-cache")
-CURRENT_OBJECT = "preset_current.json"
-HISTORY_PREFIX = "preset_history/"
-REPORT_PREFIX = "preset_reports/"
+MARKET_SUFFIX = {"A股": "", "港股": "_hk", "美股": "_us"}
+
+
+def market_suffix(market):
+    return MARKET_SUFFIX.get(market, "")
+
+
+def current_object(market="A股"):
+    return f"preset_current{market_suffix(market)}.json"
+
+
+def history_prefix(market="A股"):
+    return f"preset_history{market_suffix(market)}/"
+
+
+def report_prefix(market="A股"):
+    return f"preset_reports{market_suffix(market)}/"
+
+
+# 兼容旧调用：A 股对象路径保持不变
+CURRENT_OBJECT = current_object("A股")
+HISTORY_PREFIX = history_prefix("A股")
+REPORT_PREFIX = report_prefix("A股")
 
 # 与 Stock_app.STRATEGY_DEFAULTS 的 A 股基线一致（start_cash/sim_days 不参与预设覆盖）
 BASELINE_PARAMS = {
@@ -66,18 +86,36 @@ _CACHE = {}
 _LOCK = threading.Lock()
 
 
-def baseline_preset():
+def baseline_params(market="A股"):
+    """返回对应市场的代码内置基线；港美股禁用 A 股特有规则并使用市场费率。"""
+    p = dict(BASELINE_PARAMS)
+    p["market"] = market
+    if market != "A股":
+        import market_profile as mp
+        prof = mp.get_profile(market)
+        p.update({
+            "check_reduction": False, "check_unlock": False, "unlock_days": 0,
+            "reduction_days": 0, "include_ma": False, "no_chase_zt": False,
+            "t_plus_1": prof["t_plus_1"], "commission_rate": prof["commission_rate"],
+            "min_commission": prof["min_commission"], "stamp_tax_rate": prof["stamp_tax_rate"],
+        })
+    return p
+
+
+def baseline_preset(market="A股"):
     """代码内置 baseline v1；首次部署云端为空时由滚动脚本上传。"""
+    reason = ("严格 6 条 AND + 解禁 30 天" if market == "A股"
+              else "严格 6 条 AND + 分市场费率/T+0 口径")
     return {
         "schema": 1,
-        "market": "A股",
+        "market": market,
         "version": "baseline-v1",
         "version_num": 1,
         "generated_at": "2026-12-29T00:00:00",
         "effective_at": "2026-12-29T00:00:00",
-        "params": dict(BASELINE_PARAMS),
+        "params": baseline_params(market),
         "previous_version": "",
-        "change_reason": "代码内置基线：严格 6 条 AND + 解禁 30 天",
+        "change_reason": f"代码内置基线：{reason}",
         "validation": {},
         "history": [],
     }
@@ -110,11 +148,11 @@ def upload_json(object_name, data, url, key, timeout=30):
     return True
 
 
-def load_current_preset(url=None, key=None, local_fallback=None, ttl=300):
-    """读取当前预设：内存缓存 5 分钟；失败依次回退本地文件、代码 baseline。"""
+def load_current_preset(url=None, key=None, local_fallback=None, ttl=300, market="A股"):
+    """读取指定市场当前预设：内存缓存 5 分钟；失败回退本地文件、代码 baseline。"""
     url = str(url or os.environ.get("SUPABASE_URL") or os.environ.get("SUPABASE_STOCK_URL") or "").rstrip("/")
     key = key or os.environ.get("SUPABASE_SECRET_KEY") or os.environ.get("SUPABASE_STOCK_SECRET_KEY") or ""
-    ck = (url, bool(key))
+    ck = (url, bool(key), market)
     now = time.time()
     with _LOCK:
         hit = _CACHE.get(ck)
@@ -123,8 +161,8 @@ def load_current_preset(url=None, key=None, local_fallback=None, ttl=300):
     preset = None
     if url and key:
         try:
-            candidate = download_json(CURRENT_OBJECT, url, key)
-            if isinstance(candidate, dict) and candidate.get("market") == "A股" and isinstance(candidate.get("params"), dict):
+            candidate = download_json(current_object(market), url, key)
+            if isinstance(candidate, dict) and candidate.get("market") == market and isinstance(candidate.get("params"), dict):
                 preset = candidate
         except Exception:
             preset = None
@@ -132,12 +170,12 @@ def load_current_preset(url=None, key=None, local_fallback=None, ttl=300):
         try:
             with open(local_fallback, encoding="utf-8") as f:
                 candidate = json.load(f)
-            if isinstance(candidate, dict) and isinstance(candidate.get("params"), dict):
+            if isinstance(candidate, dict) and candidate.get("market", market) == market and isinstance(candidate.get("params"), dict):
                 preset = candidate
         except Exception:
             preset = None
     if preset is None:
-        preset = baseline_preset()
+        preset = baseline_preset(market)
     with _LOCK:
         _CACHE[ck] = (now, preset)
     return preset
@@ -178,14 +216,12 @@ def resolve_strategy_params(params, market="A股", url=None, key=None, base=None
     返回新 dict，不修改入参。start_cash / sim_days 永远保留用户原值。
     """
     out = dict(params or {})
-    if market != "A股":
-        return out
-    preset = load_current_preset(url, key, local_fallback=local_fallback)
+    preset = load_current_preset(url, key, local_fallback=local_fallback, market=market)
     source = str(out.get("_profile_source") or "")
     if source in ("optimized", "custom"):
         return out
-    if source == "baseline" or (source == "" and is_baselike(out)):
-        merged = dict(base or {})
+    if source == "baseline" or (source == "" and is_baselike(out, baseline_params(market))):
+        merged = dict(base or baseline_params(market))
         merged.update({k: v for k, v in (preset.get("params") or {}).items() if k in merged or k.startswith("_rule")})
         # 用户资金/回测天数不被预设覆盖
         for k in ("start_cash", "sim_days"):

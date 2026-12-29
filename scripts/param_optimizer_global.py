@@ -161,12 +161,21 @@ def build_data(market, log=print):
     return data
 
 
-def load_data(market, rebuild=False, log=print):
+def load_data(market, rebuild=False, log=print, max_age_days=7):
     p = cache_path(market)
     if rebuild or not os.path.exists(p):
         return build_data(market, log)
-    with open(p, "rb") as f:
-        return pickle.load(f)
+    try:
+        with open(p, "rb") as f:
+            data = pickle.load(f)
+        age_days = (datetime.now() - datetime.fromisoformat(data.get("built_at", ""))).total_seconds() / 86400
+        latest = str((data.get("dates") or [""])[-1]).replace("-", "")
+        if age_days <= max_age_days and latest:
+            return data
+        log(f"[{market}] 缓存超过 {max_age_days} 天，重新抓取")
+    except Exception:
+        pass
+    return build_data(market, log)
 
 
 def base_cfg(market):
@@ -191,7 +200,7 @@ def _dates_between(dates, a, b):
     return [d for d in dates if a <= d <= b]
 
 
-def optimize(data, market, log=print):
+def optimize(data, market, log=print, baseline_params=None, base_config=None):
     dates_all = data["dates"]
     # 回测区间取最后 PERIOD_DAYS 个交易日（需保证前面有年线长度）
     dates = dates_all[-PERIOD_DAYS:]
@@ -199,7 +208,7 @@ def optimize(data, market, log=print):
     cut = max(10, int(len(dates) * 2 / 3))
     train, test = dates[:cut], dates[cut:]
     pre = {"quotes": data["quotes"], "bars_map": data["bars_map"]}
-    base = base_cfg(market)
+    base = dict(base_config or base_cfg(market))
 
     def run(over, seg_dates, sim_over=None):
         cfg = dict(base)
@@ -218,8 +227,9 @@ def optimize(data, market, log=print):
         log(f"  {over} {seg_dates[0]}~{seg_dates[-1]} → ret {m['ret']:+.2f}% 笔{m['trades']} 胜{m['win']}% dd{m['dd']}% ({m['sec']}s)")
         return m
 
-    baseline_params = {"j_threshold": 80, "sell_high_open_1_pct": 5.0, "sell_high_open_2_pct": 2.0,
-                       "breakout_pct": 3.0, "max_3day_gain": 7.0, "max_day_gain": 3.0}
+    baseline_params = dict(baseline_params or {"j_threshold": 80, "sell_high_open_1_pct": 5.0,
+                       "sell_high_open_2_pct": 2.0, "breakout_pct": 3.0,
+                       "max_3day_gain": 7.0, "max_day_gain": 3.0})
     base_train = run(baseline_params, train)
     base_test = run(baseline_params, test)
     base_full = run(baseline_params, dates)

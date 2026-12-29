@@ -1355,14 +1355,16 @@ def main():
             now = datetime.now(BEIJING_TZ)
             today = now.strftime("%Y%m%d")
 
-            # 系统预设每 5 分钟刷新一次：季度评审升级后，基线账户在下一轮扫描自动跟随
+            # 三市场系统预设每 5 分钟刷新一次：达标升级后，基线账户在下一轮扫描自动跟随
             if time.time() - last_preset_refresh >= 300:
                 try:
                     preset_store.clear_cache()
-                    _preset = preset_store.load_current_preset(SUPABASE_URL, SUPABASE_KEY)
-                    if _preset.get("version") != globals().get("_active_preset_version"):
-                        globals()["_active_preset_version"] = _preset.get("version")
-                        log(f"系统预设已刷新：{_preset.get('version')}（{_preset.get('generated_at')}）")
+                    active = globals().setdefault("_active_preset_versions", {})
+                    for _mk in MARKETS:
+                        _preset = preset_store.load_current_preset(SUPABASE_URL, SUPABASE_KEY, market=_mk)
+                        if _preset.get("version") != active.get(_mk):
+                            active[_mk] = _preset.get("version")
+                            log(f"{_mk} 系统预设已刷新：{_preset.get('version')}（{_preset.get('generated_at')}）")
                     last_preset_refresh = time.time()
                 except Exception as e:
                     last_preset_refresh = time.time()
@@ -1457,7 +1459,7 @@ def main():
                     continue
                 # 基线账户自动跟随当前系统预设；个人 optimized/custom 方案保持不变
                 p = preset_store.resolve_strategy_params(
-                    p, mk, SUPABASE_URL, SUPABASE_KEY, base=preset_store.BASELINE_PARAMS,
+                    p, mk, SUPABASE_URL, SUPABASE_KEY, base=preset_store.baseline_params(mk),
                 )
                 # 资金异常熔断：现金超过起始资金 5 倍视为账本异常，暂停自动交易等待人工核查
                 acc_cash = float(acc.get("cash") or acc.get("start_cash") or 50000)
