@@ -5943,6 +5943,47 @@ def render_short_term_rules_panel(results=None, rules=None, market=None):
         st.caption("短线规则开关关闭时仅按硬止损/止盈/到期执行；所有数字来自真实行情，交易逻辑推演不构成投资建议。")
 
 
+# 策略数值输入的安全边界（与 render_strategy_settings 中每个 st.number_input 的 min/max 一一对应）
+# 防止历史脏参数（单位误存、越界值）触发 StreamlitValueAboveMaxError
+_STRATEGY_NUM_BOUNDS = {
+    "hot_days": (1, 10, True), "topn": (5, 50, True), "max_members": (5, 100, True),
+    "year_ma": (100, 500, True), "half_ma": (30, 250, True), "breakout_pct": (0.5, 10.0, False),
+    "min_streak": (1, 10, True), "j_threshold": (20, 100, True), "reduction_days": (30, 365, True),
+    "leader_core_score": (6, 12, True), "buy_min_open_pct": (0.0, 10.0, False),
+    "buy_min_seal_ratio": (0.0, 5.0, False), "buy_max_broken": (0, 5, True),
+    "buy_min_sector_zt": (1, 10, True), "single_risk_pct": (0.5, 10.0, False),
+    "stop_loss_pct": (0.01, 0.30, False), "take_profit_pct": (0.01, 2.00, False),
+    "sell_high_open_1_pct": (1.0, 20.0, False), "sell_high_open_2_pct": (0.0, 15.0, False),
+    "sell_turnover_pct": (5.0, 50.0, False), "sell_stall_pct": (0.0, 15.0, False),
+    "sell_j_high": (80.0, 150.0, False), "max_hold_days": (1, 120, True),
+    "start_cash": (1000.0, 10000000.0, False), "max_positions": (1, 20, True),
+    "position_pct": (0.05, 1.00, False), "max_new_per_day": (1, 10, True),
+    "slippage_pct": (0.0, 0.010, False), "commission_rate": (0.0, 0.005, False),
+    "stamp_tax_rate": (0.0, 0.005, False), "sim_days": (10, 250, True),
+}
+
+
+def _sanitize_strategy_defaults(d):
+    """修正历史脏参数并 clamp 到控件边界：兼容把小数比例误存为百分比的情况"""
+    out = dict(d or {})
+    # 兼容旧账户把止盈/止损/仓位误存为百分比数值（如 20.0 实为 20% -> 0.20）
+    for key, upper in (("take_profit_pct", 2.0), ("stop_loss_pct", 0.30), ("position_pct", 1.0)):
+        try:
+            v = float(out.get(key, 0))
+        except (TypeError, ValueError):
+            v = 0.0
+        if v > upper and v <= upper * 100:
+            out[key] = v / 100.0
+    for key, (lo, hi, is_int) in _STRATEGY_NUM_BOUNDS.items():
+        try:
+            v = float(out.get(key, lo))
+        except (TypeError, ValueError):
+            v = float(lo)
+        v = max(lo, min(hi, v))
+        out[key] = int(round(v)) if is_int else v
+    return out
+
+
 def market_strategy_defaults(market="A股"):
     """按市场返回默认策略参数（港美股自动禁用 A 股涨跌停/减持/T+1 口径）"""
     prof = mp.get_profile(market)
@@ -5967,6 +6008,7 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
     d = {**market_strategy_defaults(mk), **(defaults or {})}
     if d.get("market") and d["market"] != mk:
         d = market_strategy_defaults(mk)  # 切换市场后不沿用旧市场的费用/T+1口径
+    d = _sanitize_strategy_defaults(d)
     k = lambda name: f"{prefix}_{mk}_{name}"
     is_a = mk == "A股"
 
@@ -6013,7 +6055,7 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
             single_risk_pct = st.number_input("单笔亏损≤总资金(%)", 0.5, 10.0, float(d["single_risk_pct"]), 0.5, key=k("single_risk"))
         with b3:
             stop_loss_pct = st.number_input("卖出：硬止损(%)", 1.0, 30.0, float(d["stop_loss_pct"]) * 100, 0.5, key=k("stop")) / 100.0
-            take_profit_pct = st.number_input("卖出：止盈(%)", 1.0, 200.0, float(d["take_profit_pct"]) * 100, 1.0, key=k("tp"))
+            take_profit_pct = st.number_input("卖出：止盈(%)", 1.0, 200.0, float(d["take_profit_pct"]) * 100, 1.0, key=k("tp")) / 100.0
             sell_high_open_1_pct = st.number_input("卖出：高开≥(%)分两笔卖", 1.0, 20.0, float(d["sell_high_open_1_pct"]), 0.5, key=k("sell_ho1"))
         with b4:
             sell_high_open_2_pct = st.number_input("卖出：高开≥(%)看均价线", 0.0, 15.0, float(d["sell_high_open_2_pct"]), 0.5, key=k("sell_ho2"))
