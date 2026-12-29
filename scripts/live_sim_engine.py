@@ -498,7 +498,8 @@ def _sig_key(p):
         int(p.get("year_ma", 250)), int(p.get("half_ma", 120)),
         float(p.get("breakout_pct", 3.0)), int(p.get("min_streak", 3)),
         float(p.get("j_threshold", 80)), bool(p.get("check_reduction", True)),
-        bool(p.get("check_unlock", True)), int(p.get("unlock_days", 180)),
+        bool(p.get("check_unlock", True)), int(p.get("unlock_days", 30)),
+        bool(p.get("strict_mode", False)), int(p.get("min_score", 5)),
         float(p.get("max_3day_gain", 7.0)), float(p.get("max_day_gain", 3.0)),
         bool(p.get("include_hot_sectors", True)), bool(p.get("include_leaders", True)),
         bool(p.get("include_ma", True)), int(p.get("resonance_min", 0)),
@@ -591,15 +592,19 @@ def _screen_global_live(market, pool, quotes, params):
         ok1, ma_desc = core.condition1_ma_arr(closes, year_ma, half_ma, breakout)
         if not ok1:
             continue
-        ok3, streak = core.condition3_macd(closes, min_streak)
-        if not ok3:
+        sc = core.score_candidate_arr(
+            highs, lows, closes, None,
+            min_streak=min_streak, j_threshold=j_th,
+            max_3day_gain=float(params.get("max_3day_gain", 7.0)),
+            max_day_gain=float(params.get("max_day_gain", 3.0)),
+            year_ma=year_ma,
+        )
+        if not sc:
             continue
-        ok4, j_val = core.condition4_kdj_arr(highs, lows, closes, j_th)
-        if not ok4:
-            continue
-        ok6, gain_3d, gain_day = core.condition6_momentum(
-            closes, float(params.get("max_3day_gain", 7.0)), float(params.get("max_day_gain", 3.0)))
-        if not ok6:
+        if bool(params.get("strict_mode", False)):
+            if not (sc["macd_ok"] and sc["j_ok"] and sc["gain_ok"]):
+                continue
+        elif sc["score"] < int(params.get("min_score", 5)):
             continue
         src = []
         if info.get("source") == "futu_live":
@@ -611,10 +616,14 @@ def _screen_global_live(market, pool, quotes, params):
         out.append({
             "code": code, "name": info.get("name") or code,
             "close": q["close"], "ma_desc": ma_desc,
-            "macd_streak": streak, "j": float(j_val), "source": " · ".join(src),
-            "gain_3d": gain_3d, "gain_day": gain_day, "unlock_clear": None,
+            "macd_streak": sc["macd_streak"], "j": float(sc["j"]), "source": " · ".join(src),
+            "gain_3d": sc["gain_3d"], "gain_day": sc["gain_day"], "unlock_clear": None,
+            "score": sc["score"], "grade": sc["grade"], "buy_type": sc["buy_type"],
         })
-    out.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
+    if bool(params.get("strict_mode", False)):
+        out.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
+    else:
+        out.sort(key=lambda x: (x["score"], -x["gain_day"]), reverse=True)
     return out
 
 
@@ -710,10 +719,12 @@ def screen_live_compact(daily, pool, reduction, quotes, params, today):
     red_set = set(reduction) if params.get("check_reduction", True) else set()
     unlock_set = set()
     if params.get("check_unlock", True):
-        unlock_set = core.get_unlock_codes(today, int(params.get("unlock_days", 180)))
+        unlock_set = core.get_unlock_codes(today, int(params.get("unlock_days", 30)))
         if unlock_set is None:
             log(f"⚠️ {today} 未来解禁数据未知，实时筛选停止（不将未知视为通过）")
             return []
+    strict_mode = bool(params.get("strict_mode", False))
+    min_score = int(params.get("min_score", 5))
     out = []
     for code, info in pool.items():
         if code in red_set or code in unlock_set:
@@ -731,16 +742,20 @@ def screen_live_compact(daily, pool, reduction, quotes, params, today):
         ok1, ma_desc = core.condition1_ma_arr(closes, year_ma, sp["half_ma"], sp["breakout_near_pct"])
         if not ok1:
             continue
-        ok3, streak = core.condition3_macd(closes, sp["min_streak"])
-        if not ok3:
+        sc = core.score_candidate_arr(
+            highs, lows, closes, None,
+            min_streak=sp["min_streak"], j_threshold=sp["j_threshold"],
+            max_3day_gain=float(params.get("max_3day_gain", 7.0)),
+            max_day_gain=float(params.get("max_day_gain", 3.0)),
+            year_ma=year_ma,
+        )
+        if not sc:
             continue
-        js = core.condition4_kdj_arr(highs, lows, closes, 9)
-        if not js or js[-1] >= sp["j_threshold"]:
-            continue
-        j_val = js[-1]
-        ok6, gain_3d, gain_day = core.condition6_momentum(
-            closes, float(params.get("max_3day_gain", 7.0)), float(params.get("max_day_gain", 3.0)))
-        if not ok6:
+        # 盘中量能尚未收盘，不参与 8 分量能项；满分 6 分
+        if strict_mode:
+            if not (sc["macd_ok"] and sc["j_ok"] and sc["gain_ok"]):
+                continue
+        elif sc["score"] < min_score:
             continue
         src = []
         if info.get("source") == "futu_live":
@@ -754,10 +769,14 @@ def screen_live_compact(daily, pool, reduction, quotes, params, today):
         out.append({
             "code": code, "name": info.get("name") or code,
             "close": q["close"], "ma_desc": ma_desc,
-            "macd_streak": streak, "j": j_val, "source": " · ".join(src),
-            "gain_3d": gain_3d, "gain_day": gain_day, "unlock_clear": True,
+            "macd_streak": sc["macd_streak"], "j": sc["j"], "source": " · ".join(src),
+            "gain_3d": sc["gain_3d"], "gain_day": sc["gain_day"], "unlock_clear": True,
+            "score": sc["score"], "grade": sc["grade"], "buy_type": sc["buy_type"],
         })
-    out.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
+    if strict_mode:
+        out.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
+    else:
+        out.sort(key=lambda x: (x["score"], -x["gain_day"]), reverse=True)
     return out
 
 

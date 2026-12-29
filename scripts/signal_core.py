@@ -521,6 +521,83 @@ def condition4_kdj(bars, j_threshold=KDJ_J_THRESHOLD):
                               [b["close"] for b in bars], j_threshold)
 
 
+def score_candidate_arr(highs, lows, closes, vols=None, *,
+                        min_streak=MIN_MACD_STREAK, j_threshold=KDJ_J_THRESHOLD,
+                        max_3day_gain=7.0, max_day_gain=3.0, year_ma=YEAR_MA,
+                        macd_strict=False):
+    """
+    主线龙头质量分（0~8 分）：把朋友 6 条中的 MACD / KDJ / 涨幅由「一票否决」改为「打分项」。
+    理由：MACD 红柱连续递增 = 短期动能加速，与 KDJ J<80 在数据上高度互斥；
+    全部 AND 会导致常态空仓，且系统性筛掉最强主线龙头。
+    硬门槛仍保留：主线题材 + 年线位置 + 减持/解禁排雷。
+    """
+    if len(closes) < 5:
+        return None
+    ok3, streak = condition3_macd(closes, min_streak, strict_whole_streak=macd_strict)
+    js = kdj_j_arr(highs, lows, closes, 9)
+    j_val = js[-1] if js else 999.0
+    ok6, gain_3d, gain_day = condition6_momentum(closes, max_3day_gain, max_day_gain)
+    if vols and len(vols) >= 20:
+        ma_v = sum(vols[-20:]) / 20.0
+        vol_ratio = (vols[-1] / ma_v) if ma_v > 0 else 0.0
+    else:
+        vol_ratio = 0.0
+
+    score, tags = 0, []
+    if ok3:
+        score += 2
+        tags.append("MACD近3日递增")
+    elif streak >= min_streak:
+        score += 1
+        tags.append("MACD红柱延续")
+    if j_val < j_threshold:
+        score += 2
+        tags.append("J未超买")
+    elif j_val < 100:
+        score += 1
+        tags.append("J强势区")
+    else:
+        tags.append("J高位钝化")
+    if ok6:
+        score += 2
+        tags.append("不追高")
+    elif gain_3d <= max_3day_gain + 3.0 and gain_day <= max_day_gain + 4.0:
+        score += 1
+        tags.append("半路可参与")
+    else:
+        tags.append("追高风险")
+    if 1.2 <= vol_ratio <= 4.0:
+        score += 2
+        tags.append("温和放量")
+    elif vol_ratio > 4.0:
+        score += 1
+        tags.append("异动放量")
+
+    grade = "核心候选" if score >= 7 else ("备选观察" if score >= 5 else "剔除")
+    if ok6:
+        buy_type = "回踩确认" if gain_day <= 0.5 else "低吸不追高"
+    elif 0 < gain_day <= max_day_gain + 4.0:
+        buy_type = "半路放量"
+    else:
+        buy_type = "动能延续"
+    ma_y = sum(closes[-year_ma:]) / year_ma if len(closes) >= year_ma else closes[-1]
+    stop_loss = round(max(ma_y, closes[-1] * 0.96), 2)
+    return {
+        "score": score, "grade": grade, "tags": tags, "buy_type": buy_type,
+        "stop_loss": stop_loss, "vol_ratio": vol_ratio,
+        "macd_ok": ok3, "macd_streak": streak, "j": j_val, "j_ok": j_val < j_threshold,
+        "gain_3d": gain_3d, "gain_day": gain_day, "gain_ok": ok6,
+    }
+
+
+def score_candidate(bars, **kwargs):
+    """bars 版质量打分，委托 score_candidate_arr"""
+    return score_candidate_arr(
+        [b["high"] for b in bars], [b["low"] for b in bars],
+        [b["close"] for b in bars], [b.get("vol") or 0 for b in bars], **kwargs
+    )
+
+
 def screen(
     hist,
     pool,
@@ -538,11 +615,22 @@ def screen(
     max_3day_gain=7.0,
     max_day_gain=3.0,
     macd_strict=False,
+    strict_mode=False,
+    min_score=5,
     return_stats=False,
 ):
+    """
+    主线龙头筛选：
+      strict_mode=False（默认，推荐）：3 条硬门槛（主线题材/年线位置/减持解禁排雷）+ 4 项质量打分分级；
+      strict_mode=True：朋友 6 条全部一票否决（严格口径，容易空仓）。
+    """
     results = []
-    funnel = {"日线不足": 0, "减持排除": 0, "解禁排除": 0, "年线淘汰": 0,
-              "MACD淘汰": 0, "KDJ淘汰": 0, "涨幅淘汰": 0, "通过": 0}
+    if strict_mode:
+        funnel = {"日线不足": 0, "减持排除": 0, "解禁排除": 0, "年线淘汰": 0,
+                  "MACD淘汰": 0, "KDJ淘汰": 0, "涨幅淘汰": 0, "通过": 0}
+    else:
+        funnel = {"日线不足": 0, "减持排除": 0, "解禁排除": 0, "年线淘汰": 0,
+                  "评分不足": 0, "核心候选": 0, "备选观察": 0}
     if check_unlock and unlock_codes is None:
         dates = [bars[-1]["date"] for bars in hist.values() if bars]
         unlock_codes = get_unlock_codes(max(dates)) if dates else None
@@ -563,19 +651,30 @@ def screen(
         if not ok1:
             funnel["年线淘汰"] += 1
             continue
-        ok3, streak = condition3_macd(closes, min_streak, strict_whole_streak=macd_strict)
-        if not ok3:
-            funnel["MACD淘汰"] += 1
+        sc = score_candidate(
+            bars, min_streak=min_streak, j_threshold=j_threshold,
+            max_3day_gain=max_3day_gain, max_day_gain=max_day_gain,
+            year_ma=year_ma, macd_strict=macd_strict,
+        )
+        if sc is None:
+            funnel["日线不足"] += 1
             continue
-        ok4, j_val = condition4_kdj(bars, j_threshold)
-        if not ok4:
-            funnel["KDJ淘汰"] += 1
-            continue
-        ok6, gain_3d, gain_day = condition6_momentum(closes, max_3day_gain, max_day_gain)
-        if not ok6:
-            funnel["涨幅淘汰"] += 1
-            continue
-        funnel["通过"] += 1
+        if strict_mode:
+            if not sc["macd_ok"]:
+                funnel["MACD淘汰"] += 1
+                continue
+            if not sc["j_ok"]:
+                funnel["KDJ淘汰"] += 1
+                continue
+            if not sc["gain_ok"]:
+                funnel["涨幅淘汰"] += 1
+                continue
+            funnel["通过"] += 1
+        else:
+            if sc["score"] < min_score:
+                funnel["评分不足"] += 1
+                continue
+            funnel[sc["grade"]] += 1
         info = pool[code]
         source = []
         if info["hot_sectors"]:
@@ -589,14 +688,20 @@ def screen(
             "name": info["name"] or code.split(".")[0],
             "close": closes[-1],
             "ma_desc": ma_desc,
-            "macd_streak": streak,
-            "j": j_val,
-            "gain_3d": gain_3d,
-            "gain_day": gain_day,
+            "macd_streak": sc["macd_streak"],
+            "j": sc["j"],
+            "gain_3d": sc["gain_3d"],
+            "gain_day": sc["gain_day"],
             "unlock_clear": True,
             "source": " · ".join(source),
+            "score": sc["score"], "grade": sc["grade"], "buy_type": sc["buy_type"],
+            "stop_loss": sc["stop_loss"], "tags": " / ".join(sc["tags"]),
+            "vol_ratio": sc["vol_ratio"],
         })
-    results.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
+    if strict_mode:
+        results.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
+    else:
+        results.sort(key=lambda x: (x["score"], -x["gain_day"]), reverse=True)
     return (results, funnel) if return_stats else results
 
 
@@ -605,11 +710,13 @@ def screen_compact(hist_compact, pool, reduction_codes, *,
                    breakout_near_pct=BREAKOUT_NEAR_PCT,
                    min_streak=MIN_MACD_STREAK, j_threshold=KDJ_J_THRESHOLD,
                    check_reduction=True, check_unlock=True, unlock_days=180,
-                   unlock_codes=None, max_3day_gain=7.0, max_day_gain=3.0):
+                   unlock_codes=None, max_3day_gain=7.0, max_day_gain=3.0,
+                   strict_mode=False, min_score=5):
     """
-    紧凑历史缓存版 6 条件筛选（与 screen 等价，供 ECS 引擎每日预筛与盘中复用）。
+    紧凑历史缓存版主线龙头筛选（与 screen 同口径，供 ECS 引擎每日预筛与盘中复用）。
     hist_compact: {"dates": [...], "bars": {code: array/list, 每根5个float: o,h,l,c,v}}
     """
+    results = []
     dates = hist_compact.get("dates") or []
     bars_all = hist_compact.get("bars") or {}
     last_date = dates[-1] if dates else ""
@@ -619,7 +726,6 @@ def screen_compact(hist_compact, pool, reduction_codes, *,
         unlock_codes = get_unlock_codes(signal_date, unlock_days) if signal_date else None
     if check_unlock and unlock_codes is None:
         return results
-    results = []
     for code, info in pool.items():
         if code in red_set or (check_unlock and code in unlock_codes):
             continue
@@ -631,20 +737,22 @@ def screen_compact(hist_compact, pool, reduction_codes, *,
             n -= 1
         if n < year_ma:
             continue
-        highs = list(arr[1:5 * n:5])
-        lows = list(arr[2:5 * n:5])
+        vols = list(arr[4:5 * n:5])
         closes = list(arr[3:5 * n:5])
         ok1, ma_desc = condition1_ma_arr(closes, year_ma, half_ma, breakout_near_pct)
         if not ok1:
             continue
-        ok3, streak = condition3_macd(closes, min_streak)
-        if not ok3:
+        sc = score_candidate_arr(
+            list(arr[1:5 * n:5]), list(arr[2:5 * n:5]), closes, vols,
+            min_streak=min_streak, j_threshold=j_threshold,
+            max_3day_gain=max_3day_gain, max_day_gain=max_day_gain, year_ma=year_ma,
+        )
+        if not sc:
             continue
-        js = kdj_j_arr(highs, lows, closes, 9)
-        if not js or js[-1] >= j_threshold:
-            continue
-        ok6, gain_3d, gain_day = condition6_momentum(closes, max_3day_gain, max_day_gain)
-        if not ok6:
+        if strict_mode:
+            if not (sc["macd_ok"] and sc["j_ok"] and sc["gain_ok"]):
+                continue
+        elif sc["score"] < min_score:
             continue
         source = []
         if info.get("hot_sectors"):
@@ -656,10 +764,16 @@ def screen_compact(hist_compact, pool, reduction_codes, *,
         results.append({
             "code": code, "name": info.get("name") or code.split(".")[0],
             "close": closes[-1], "ma_desc": ma_desc,
-            "macd_streak": streak, "j": js[-1], "source": " · ".join(source),
-            "gain_3d": gain_3d, "gain_day": gain_day, "unlock_clear": True,
+            "macd_streak": sc["macd_streak"], "j": sc["j"], "source": " · ".join(source),
+            "gain_3d": sc["gain_3d"], "gain_day": sc["gain_day"], "unlock_clear": True,
+            "score": sc["score"], "grade": sc["grade"], "buy_type": sc["buy_type"],
+            "stop_loss": sc["stop_loss"], "tags": " / ".join(sc["tags"]),
+            "vol_ratio": sc["vol_ratio"],
         })
-    results.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
+    if strict_mode:
+        results.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
+    else:
+        results.sort(key=lambda x: (x["score"], -x["gain_day"]), reverse=True)
     return results
 
 
@@ -706,14 +820,17 @@ def build_wechat_message(buy_date, results, max_items=10):
     lines = [
         f"### 🎯 {buy_date} 热点龙头买点提醒（{len(results)}只）",
         "",
-        "同时满足：站上/面临突破年线 · 前3日热点或并购题材 · MACD红柱连续≥3日且最近3日逐日递增 · J<80 · 过去半年无减持且未来半年无解禁 · 前3日涨幅≤7%、当日涨幅≤3%",
+        "硬门槛：主线热点/并购 + 站上或面临突破年线 + 未来30天无已公告减持/解禁；"
+        "质量分 8 分（MACD动能 / KDJ位置 / 不追高 / 量能），≥7分核心候选、5-6分备选",
         "",
     ]
     for i, r in enumerate(results[:max_items], 1):
         lines.append(
-            f"**{i}. {r['name']}（{r['code']}）** ¥{r['close']:.2f}\n"
-            f"> {r['ma_desc']}｜MACD红柱连{r['macd_streak']}日递增｜J={r['j']:.1f}\n"
-            f"> 前3日{r.get('gain_3d', 0):+.2f}%｜当日{r.get('gain_day', 0):+.2f}%｜未来半年无已公告解禁\n"
+            f"**{i}. {r['name']}（{r['code']}）** ¥{r['close']:.2f}"
+            f"{('｜' + str(r.get('score')) + '分 ' + str(r.get('grade', ''))) if r.get('score') is not None else ''}\n"
+            f"> {r['ma_desc']}｜MACD红柱连{r['macd_streak']}日｜J={r['j']:.1f}"
+            f"{('｜买点:' + str(r.get('buy_type'))) if r.get('buy_type') else ''}\n"
+            f"> 前3日{r.get('gain_3d', 0):+.2f}%｜当日{r.get('gain_day', 0):+.2f}%｜未来30天无已公告解禁\n"
             f"> {r['source']}"
         )
     lines.append("\n---\n*仅供研究参考，不构成投资建议*")

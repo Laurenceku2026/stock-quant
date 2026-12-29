@@ -104,19 +104,22 @@ def build_full_message(mainline, results=None, buy_date="", include_news=True):
     lines.append("")
     lines.append("---")
     lines.append("")
-    lines.append(f"### 🎯 6条件用户选股（信号日 {buy_date or mainline.get('date', '')}）")
+    lines.append(f"### 🎯 主线龙头选股（信号日 {buy_date or mainline.get('date', '')}）")
     lines.append("")
     if results:
-        lines.append(f"共 {len(results)} 只同时满足：站上/面临突破年线 · 前3日热点或并购 · MACD红柱连续≥3日且最近3日逐日递增 · J<80 · 过去半年无减持且未来半年无解禁 · 前3日涨幅≤7%、当日涨幅≤3%")
+        lines.append(f"共 {len(results)} 只通过硬门槛（主线热点/并购 + 年线位置 + 30天排雷）并按 8 分质量分排序，≥7分核心候选、5-6分备选")
         lines.append("")
         for i, r in enumerate(results[:10], 1):
             lines.append(
-                f"**{i}. {r['name']}（{r['code']}）** ¥{r['close']:.2f}\n"
-                f"> {r['ma_desc']}｜MACD红柱连{r['macd_streak']}日递增｜J={r['j']:.1f}｜前3日{r.get('gain_3d', 0):+.2f}%｜当日{r.get('gain_day', 0):+.2f}%｜{r['source']}"
+                f"**{i}. {r['name']}（{r['code']}）** ¥{r['close']:.2f}"
+                f"{('｜' + str(r.get('score')) + '分 ' + str(r.get('grade', ''))) if r.get('score') is not None else ''}\n"
+                f"> {r['ma_desc']}｜MACD红柱连{r['macd_streak']}日｜J={r['j']:.1f}"
+                f"{('｜买点:' + str(r.get('buy_type'))) if r.get('buy_type') else ''}"
+                f"｜前3日{r.get('gain_3d', 0):+.2f}%｜当日{r.get('gain_day', 0):+.2f}%｜{r['source']}"
             )
             lines.append("")
     else:
-        lines.append("> 当前参数下暂无全部满足的标的；按主线与情绪周期档位执行，无信号即空仓")
+        lines.append("> 当前参数下暂无达标标的；按主线与情绪周期档位执行，无信号即空仓")
         lines.append("")
     lines += [
         "---",

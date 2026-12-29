@@ -6169,6 +6169,8 @@ def run_user_screener(
     use_futu_live=True,
     mainline_only=True,
     macd_strict=False,
+    strict_mode=False,
+    min_score=5,
     progress=None,
 ):
     """执行用户自定义选股，返回 (results, stats)；A股走 Tushare，港美股走东财+富途热点适配口径
@@ -6194,6 +6196,7 @@ def run_user_screener(
             max_3day_gain=max_3day_gain, max_day_gain=max_day_gain,
             include_hot_sectors=include_hot_sectors, include_leaders=include_leaders,
             mainline_only=mainline_only, allowed_codes=_codes, hot_members=hot_members,
+            strict_mode=strict_mode, min_score=min_score,
         )
         _report(100, f"{mk} 选股完成")
         return res
@@ -6316,6 +6319,8 @@ def run_user_screener(
         max_3day_gain=max_3day_gain,
         max_day_gain=max_day_gain,
         macd_strict=macd_strict,
+        strict_mode=strict_mode,
+        min_score=min_score,
         return_stats=True,
     )
     if check_unlock and core.LAST_UNLOCK_ERROR:
@@ -6340,9 +6345,9 @@ STRATEGY_DEFAULTS = {
     # 选股 6 条件与候选范围（三处统一预设，用户可输入）
     "hot_days": 3, "topn": 15, "max_members": 30,
     "year_ma": 250, "half_ma": 120, "breakout_pct": 3.0,
-    "min_streak": 3, "j_threshold": 80, "reduction_days": 180,
-    "macd_strict": False,
-    "unlock_days": 180, "check_unlock": True,
+    "min_streak": 3, "j_threshold": 80, "reduction_days": 30,
+    "macd_strict": False, "strict_mode": False, "min_score": 5,
+    "unlock_days": 30, "check_unlock": True,
     "max_3day_gain": 7.0, "max_day_gain": 3.0,
     "include_hot_sectors": True, "include_leaders": True, "include_ma": True,
     "resonance_min": 0, "check_reduction": True, "mainline_only": True,
@@ -6440,7 +6445,7 @@ def render_short_term_rules_panel(results=None, rules=None, market=None):
                 row = {
                     "代码": code, "名称": x.get("name"),
                     "六维评分": lead.get("score") if lead else "未评分",
-                    "分级": lead.get("grade") if lead else "6条件候选",
+                    "分级": lead.get("grade") if lead else "质量分候选",
                     "换手%": lead.get("turnover") if lead else "-",
                     "买点条件": lead.get("buy_cond") if lead else (
                         f"主线内高开≥{r['buy_min_open_pct']:.0f}%、放量突破且不追高"
@@ -6497,8 +6502,9 @@ def render_short_term_rules_panel(results=None, rules=None, market=None):
 _STRATEGY_NUM_BOUNDS = {
     "hot_days": (1, 10, True), "topn": (5, 50, True), "max_members": (5, 100, True),
     "year_ma": (100, 500, True), "half_ma": (30, 250, True), "breakout_pct": (0.5, 10.0, False),
-    "min_streak": (1, 10, True), "j_threshold": (20, 100, True), "reduction_days": (30, 365, True),
-    "unlock_days": (30, 365, True), "max_3day_gain": (0.0, 30.0, False), "max_day_gain": (0.0, 10.0, False),
+    "min_streak": (1, 10, True), "j_threshold": (20, 100, True), "reduction_days": (7, 365, True),
+    "unlock_days": (7, 365, True), "min_score": (4, 8, True),
+    "max_3day_gain": (0.0, 30.0, False), "max_day_gain": (0.0, 10.0, False),
     "leader_core_score": (6, 12, True), "buy_min_open_pct": (0.0, 10.0, False),
     "buy_min_seal_ratio": (0.0, 5.0, False), "buy_max_broken": (0, 5, True),
     "buy_min_sector_zt": (1, 10, True), "single_risk_pct": (0.5, 10.0, False),
@@ -6563,7 +6569,13 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
     k = lambda name: f"{prefix}_{mk}_{name}"
     is_a = mk == "A股"
 
-    with st.expander(f"⚙️ 选股参数（6条件 + {mk}主线龙头，预设可改）", expanded=screen_expanded):
+    with st.expander(f"⚙️ 选股规则（主线硬门槛 + 质量打分 · {mk}，预设可改）", expanded=screen_expanded):
+        st.caption("✅ 推荐口径：**硬门槛**（主线题材 + 站上/面临突破年线 + 排雷）必须过；"
+                   "**质量分 8 分**（MACD动能 / KDJ位置 / 不追高 / 量能承接）用于排序分级，≥7 分核心候选、5–6 分备选观察。")
+        strict_mode = st.checkbox("严格模式：朋友 6 条全部一票否决（指标互斥，极易空仓，仅作对照）",
+                                  bool(d.get("strict_mode", False)), key=k("strict_mode"))
+        min_score = st.slider("最低质量分（推荐 5；≥7 核心候选）", 4, 8, int(d.get("min_score", 5)),
+                              key=k("min_score")) if not strict_mode else int(d.get("min_score", 5))
         c1, c2, c3 = st.columns(3)
         with c1:
             hot_days = st.number_input("热点回溯交易日", 1, 10, int(d["hot_days"]), key=k("hot_days"))
@@ -6577,7 +6589,7 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
         with c3:
             min_streak = st.number_input("MACD红柱连续天数", 1, 10, int(d["min_streak"]), key=k("streak"))
             j_threshold = st.number_input("KDJ J 上限", 20, 100, int(d["j_threshold"]), key=k("j"))
-            reduction_days = st.number_input("未来无减持的天数", 30, 365, int(d["reduction_days"]), key=k("red_days")) if is_a else int(d["reduction_days"])
+            reduction_days = st.number_input("未来无减持的天数", 7, 365, int(d["reduction_days"]), key=k("red_days")) if is_a else int(d["reduction_days"])
         b1, b2, b3, b4 = st.columns(4)
         with b1:
             inc_hot = st.checkbox("基于热点板块成分股", bool(d["include_hot_sectors"]), key=k("inc_hot"))
@@ -6589,18 +6601,20 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
             use_res = st.checkbox("短中长共振", int(d.get("resonance_min", 0)) > 0, key=k("use_res"))
         resonance_min = st.slider("最少共振周期数（满分4）", 2, 4, int(d.get("resonance_min", 3) or 3), key=k("res_min")) if use_res else 0
         check_reduction = st.checkbox(f"排除未来 {int(reduction_days)} 天内减持", bool(d["check_reduction"]), key=k("chk_red")) if is_a else False
-        macd_strict = st.checkbox("MACD 整段红柱逐日递增（严格模式，极易选不出票）", bool(d.get("macd_strict", False)), key=k("macd_strict"))
+        macd_strict = st.checkbox("MACD 整段红柱逐日递增（仅在严格模式生效）", bool(d.get("macd_strict", False)), key=k("macd_strict")) if strict_mode else False
         check_unlock = st.checkbox(f"排除未来 {int(d['unlock_days'])} 天内已公告解禁", bool(d["check_unlock"]), key=k("chk_unlock")) if is_a else False
         r1, r2 = st.columns(2)
         with r1:
             max_day_gain = st.number_input("信号日涨幅≤(%)", 0.0, 10.0, float(d["max_day_gain"]), 0.5, key=k("gain_day"))
         with r2:
-            unlock_days = st.number_input("未来解禁排除天数", 30, 365, int(d["unlock_days"]), key=k("unlock_days")) if is_a else int(d["unlock_days"])
+            unlock_days = st.number_input("未来解禁排除天数", 7, 365, int(d["unlock_days"]), key=k("unlock_days")) if is_a else int(d["unlock_days"])
         mainline_only = st.checkbox("只做主线龙头（主线+热点板块+10大龙头成分内筛选）", bool(d["mainline_only"]), key=k("mainline_only"))
         st.caption(f"📌 {prof['screener_desc']}")
-        st.caption("口径说明：用户选股/历史回溯使用信号日收盘价；实时监控使用提醒时点的盘中价。MACD 要求连续红柱≥设定天数且最近 3 日逐日变长，可勾选「整段严格递增」进一步收紧。")
+        st.caption("为什么改：MACD 红柱连续递增与 J<80 在实盘高度互斥（越强 J 越高），6 条一票否决会常态化 0 结果。"
+                   "现已把 MACD / KDJ / 前3日与当日涨幅 / 量能改为 8 分质量分，只保留主线、年线、排雷为硬门槛。")
         if is_a:
-            st.caption("减持/解禁口径：未来无减持按近 N 天已公告减持计划/减持记录排除；未来解禁按 Tushare 已公告解禁日排除，数据缺失时会停止筛选并提示。")
+            st.caption("减持/解禁口径：仅排除已公告且尚未结束的减持与未来已公告解禁日（默认 30 天）；"
+                       "未来是否临时减持无法事前预知，故不作事后条件。解禁数据缺失时会停止筛选并提示。")
 
     with st.expander(f"📐 短线买卖规则（{'六维' if is_a else '六维资金催化'}买入+卖出条件，预设可改）", expanded=rules_expanded):
         short_rules = st.checkbox(
@@ -6671,7 +6685,7 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
         "hot_days": hot_days, "topn": topn, "max_members": max_members,
         "year_ma": year_ma, "half_ma": half_ma, "breakout_pct": breakout_pct,
         "min_streak": min_streak, "j_threshold": j_threshold, "reduction_days": reduction_days,
-        "macd_strict": macd_strict,
+        "macd_strict": macd_strict, "strict_mode": strict_mode, "min_score": min_score,
         "unlock_days": unlock_days, "check_unlock": check_unlock,
         "max_3day_gain": max_3day_gain, "max_day_gain": max_day_gain,
         "include_hot_sectors": inc_hot, "include_leaders": inc_leader, "include_ma": inc_ma,
@@ -6755,6 +6769,8 @@ def render_user_screener():
                     include_ma=cfg["include_ma"], resonance_min=cfg["resonance_min"],
                     check_reduction=cfg["check_reduction"], mainline_only=cfg["mainline_only"],
                     macd_strict=cfg.get("macd_strict", False),
+                    strict_mode=cfg.get("strict_mode", False),
+                    min_score=cfg.get("min_score", 5),
                     progress=_scr_progress,
                 )
                 _bar.progress(100)
@@ -6776,29 +6792,40 @@ def render_user_screener():
         return
 
     results = st.session_state.get("scr_results") or []
+    is_strict = bool((st.session_state.get("scr_cfg") or {}).get("strict_mode", False))
     if stats:
         st.caption(
             f"📅 信号交易日 {stats.get('buy_date','-')} | 候选池 {stats.get('pool',0)} 只"
             f"（富途实时热点融合 {stats.get('futu_live',0)} 条） | "
-            f"排除减持 {stats.get('reduction',0)} 只 | 全部条件满足 {len(results)} 只"
+            f"排除减持 {stats.get('reduction',0)} 只 | "
+            f"{'严格全条件通过' if is_strict else '质量分达标'} {len(results)} 只"
         )
     funnel = stats.get("funnel") or {}
     if funnel:
         st.caption("🔎 逐条件淘汰：" + " ｜ ".join(f"{k} {v}" for k, v in funnel.items()))
     if not results:
-        st.info("当前参数下无符合全部条件的股票。请对照上方「逐条件淘汰」找出主要卡点，再放宽对应参数重试。")
+        if is_strict:
+            st.info("严格模式下 6 条全部一票否决，容易因 MACD 递增与 J<80 互斥而空仓；"
+                    "建议取消勾选「严格模式」，改用推荐的主线硬门槛 + 质量分排序。")
+        else:
+            st.info("当前参数下无达标股票。请对照上方「逐条件淘汰」找出主要卡点，再放宽对应参数重试。")
         return
 
     df = pd.DataFrame([{
         "代码": r["code"], "名称": r["name"], f"收盘价({prof['currency']})": round(r["close"], 2),
+        **({"质量分": r.get("score", "-"), "分级": r.get("grade", "-"), "买点": r.get("buy_type", "-")} if not is_strict else {}),
         "均线信号": r["ma_desc"], "MACD红柱天数": r["macd_streak"],
         "KDJ J": round(r["j"], 1),
         "前3日涨幅%": round(r.get("gain_3d", 0), 2),
         "当日涨幅%": round(r.get("gain_day", 0), 2),
+        "止损参考": r.get("stop_loss", "-") if not is_strict else "-",
         "未来解禁": "已排除" if r.get("unlock_clear") else "不适用",
         "来源": r["source"],
     } for r in results])
     st.dataframe(df, use_container_width=True, hide_index=True)
+    if not is_strict:
+        st.caption("⭐ 分级：≥7 分核心候选、5–6 分备选观察；止损参考取「跌破年线」与「买入价 -4%」的较高者。"
+                   "质量分越高代表动能、位置与量能共振越好，仍须结合盘口与情绪周期决策。")
 
     st.caption("➕ 关注写入推荐股票池（需登录）；每日定时由 ECS 准时推送十大财经新闻 + 市场主线 + 热点板块 + 10大龙头 + 选股结果")
     for i, r in enumerate(results[:10]):
@@ -7384,7 +7411,7 @@ def build_test_push_message(news, results, buy_date="", params_desc="", mainline
             )
             lines.append("")
     else:
-        lines.append("> 当前参数下暂无符合全部条件的股票，可在「用户选股」放宽参数后再测")
+        lines.append("> 当前参数下暂无达标标的，可在「用户选股」调整质量分或参数后再测")
         lines.append("")
     lines.append("---\n**执行纪律**：次日高开≥5% 9:30-9:35 分两笔卖；高开2%-5% 看9:35均价线；平/低开直接走；硬止损 -5%，单笔亏损 ≤ 总资金3%；高位换手>15%且涨幅<3%、KDJ J从>100回落减仓")
     lines.append("\n*以上为交易逻辑推演，不构成投资建议，短线交易风险极高，请自行决策并严格控制仓位*")

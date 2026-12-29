@@ -257,7 +257,8 @@ def screen_global_market(market, *, hot_days=3, topn=15, max_members=30,
                          max_3day_gain=7.0, max_day_gain=3.0,
                          include_hot_sectors=True, include_leaders=True,
                          mainline_only=True, allowed_codes=None,
-                         hot_members=None, max_candidates=90):
+                         hot_members=None, max_candidates=90,
+                         strict_mode=False, min_score=5):
     """
     港美股 6 条件适配版选股：
       ① 年线/半年线（与 A 股同一公式）
@@ -302,17 +303,21 @@ def screen_global_market(market, *, hot_days=3, topn=15, max_members=30,
         closes = [b["close"] for b in bars]
         highs = [b["high"] for b in bars]
         lows = [b["low"] for b in bars]
+        vols = [b.get("volume") or 0 for b in bars]
         ok1, ma_desc = core.condition1_ma_arr(closes, year_ma, half_ma, breakout_pct / 100.0)
         if not ok1:
             return None
-        ok3, streak = core.condition3_macd(closes, min_streak)
-        if not ok3:
+        sc = core.score_candidate_arr(
+            highs, lows, closes, vols,
+            min_streak=min_streak, j_threshold=j_threshold,
+            max_3day_gain=max_3day_gain, max_day_gain=max_day_gain, year_ma=year_ma,
+        )
+        if not sc:
             return None
-        ok4, j_val = core.condition4_kdj_arr(highs, lows, closes, j_threshold)
-        if not ok4:
-            return None
-        ok6, gain_3d, gain_day = core.condition6_momentum(closes, max_3day_gain, max_day_gain)
-        if not ok6:
+        if strict_mode:
+            if not (sc["macd_ok"] and sc["j_ok"] and sc["gain_ok"]):
+                return None
+        elif sc["score"] < min_score:
             return None
         src = []
         if q.get("name") and hot_members and code in hot_members:
@@ -323,10 +328,12 @@ def screen_global_market(market, *, hot_days=3, topn=15, max_members=30,
         return {
             "code": code, "name": q.get("name") or code,
             "close": closes[-1], "ma_desc": ma_desc,
-            "macd_streak": streak, "j": float(j_val),
-            "gain_3d": gain_3d, "gain_day": gain_day, "unlock_clear": None,
+            "macd_streak": sc["macd_streak"], "j": float(sc["j"]),
+            "gain_3d": sc["gain_3d"], "gain_day": sc["gain_day"], "unlock_clear": None,
             "source": " · ".join(src),
             "pct": round(float(q.get("pct") or 0), 2),
+            "score": sc["score"], "grade": sc["grade"], "buy_type": sc["buy_type"],
+            "stop_loss": sc["stop_loss"],
         }
 
     results = []
@@ -334,7 +341,10 @@ def screen_global_market(market, *, hot_days=3, topn=15, max_members=30,
         for r in ex.map(_check, ordered):
             if r:
                 results.append(r)
-    results.sort(key=lambda x: (x["macd_streak"], x["pct"]), reverse=True)
+    if strict_mode:
+        results.sort(key=lambda x: (x["macd_streak"], x["pct"]), reverse=True)
+    else:
+        results.sort(key=lambda x: (x["score"], -x["gain_day"]), reverse=True)
     return results[:40], {
         "buy_date": bar_date(ordered),
         "pool": len(ordered), "reduction": 0, "futu_live": len(hot_members or {}),
@@ -490,25 +500,30 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
             ok1, _ = core.condition1_ma_arr(closes, year_ma, half_ma, float(cfg.get("breakout_pct", 3.0)) / 100.0)
             if not ok1:
                 continue
-            ok3, streak = core.condition3_macd(closes, int(cfg.get("min_streak", 3)))
-            if not ok3:
+            sc = core.score_candidate_arr(
+                [b["high"] for b in hist], [b["low"] for b in hist], closes,
+                [b.get("volume") or 0 for b in hist],
+                min_streak=int(cfg.get("min_streak", 3)),
+                j_threshold=float(cfg.get("j_threshold", 80)),
+                max_3day_gain=float(cfg.get("max_3day_gain", 7.0)),
+                max_day_gain=float(cfg.get("max_day_gain", 3.0)),
+                year_ma=year_ma,
+            )
+            if not sc:
                 continue
-            ok4, _ = core.condition4_kdj_arr([b["high"] for b in hist], [b["low"] for b in hist],
-                                             closes, float(cfg.get("j_threshold", 80)))
-            if not ok4:
+            if cfg.get("strict_mode", False):
+                if not (sc["macd_ok"] and sc["j_ok"] and sc["gain_ok"]):
+                    continue
+            elif sc["score"] < int(cfg.get("min_score", 5)):
                 continue
-            ok6, _, _ = core.condition6_momentum(
-                closes, float(cfg.get("max_3day_gain", 7.0)), float(cfg.get("max_day_gain", 3.0)))
-            if not ok6:
-                continue
-            candidates.append((streak, code, hist[-1]["amount"]))
+            candidates.append((sc["score"], sc["macd_streak"], code, hist[-1]["amount"]))
         candidates.sort(reverse=True)
         signals_count += len(candidates)
         equity = cash + sum(pos["buy_price"] * pos["shares"] for pos in positions.values())
         risk_cap = equity * single_risk / 100.0 / max(stop_loss, 0.01)
         slots = min(max_new, max_positions - len(positions))
         bought = 0
-        for _streak, code, _amt in candidates:
+        for _score, _streak, code, _amt in candidates:
             if bought >= slots:
                 break
             if code in positions:

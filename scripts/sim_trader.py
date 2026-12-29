@@ -47,8 +47,9 @@ DEFAULT_SCREEN_PARAMS = {
     "min_streak": core.MIN_MACD_STREAK,
     "j_threshold": core.KDJ_J_THRESHOLD,
     "check_reduction": True,
-    "check_unlock": True, "unlock_days": 180,
+    "check_unlock": True, "unlock_days": 30,
     "max_3day_gain": 7.0, "max_day_gain": 3.0,
+    "strict_mode": False, "min_score": 5,
 }
 
 
@@ -84,15 +85,19 @@ def pick_signals(hist, pool, reduction_codes, trade_date, screen_params=None, ma
         )
         if not ok1:
             continue
-        ok3, streak = core.condition3_macd(closes, int(sp["min_streak"]))
-        if not ok3:
+        sc = core.score_candidate(
+            past, min_streak=int(sp["min_streak"]),
+            j_threshold=float(sp["j_threshold"]),
+            max_3day_gain=float(sp.get("max_3day_gain", 7.0)),
+            max_day_gain=float(sp.get("max_day_gain", 3.0)),
+            year_ma=year_ma,
+        )
+        if not sc:
             continue
-        ok4, j_val = core.condition4_kdj(past, float(sp["j_threshold"]))
-        if not ok4:
-            continue
-        ok6, gain_3d, gain_day = core.condition6_momentum(
-            closes, float(sp.get("max_3day_gain", 7.0)), float(sp.get("max_day_gain", 3.0)))
-        if not ok6:
+        if sp.get("strict_mode", False):
+            if not (sc["macd_ok"] and sc["j_ok"] and sc["gain_ok"]):
+                continue
+        elif sc["score"] < int(sp.get("min_score", 5)):
             continue
         info = pool.get(code, {})
         out.append({
@@ -100,9 +105,10 @@ def pick_signals(hist, pool, reduction_codes, trade_date, screen_params=None, ma
             "name": info.get("name") or code.split(".")[0],
             "close": past[-1]["close"],
             "ma_desc": ma_desc,
-            "macd_streak": streak,
-            "j": j_val,
-            "gain_3d": gain_3d, "gain_day": gain_day, "unlock_clear": True,
+            "macd_streak": sc["macd_streak"],
+            "j": sc["j"],
+            "gain_3d": sc["gain_3d"], "gain_day": sc["gain_day"], "unlock_clear": True,
+            "score": sc["score"], "grade": sc["grade"], "buy_type": sc["buy_type"],
             "source": " · ".join(
                 ([("热点:" + "/".join(sorted(info.get("hot_sectors") or set())[:2]))]
                  if info.get("hot_sectors") else [])
@@ -110,7 +116,10 @@ def pick_signals(hist, pool, reduction_codes, trade_date, screen_params=None, ma
                 + (["龙头股"] if info.get("is_leader") else [])
             ),
         })
-    out.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
+    if sp.get("strict_mode", False):
+        out.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
+    else:
+        out.sort(key=lambda x: (x["score"], -x["gain_day"]), reverse=True)
     return out[:max_items]
 
 
