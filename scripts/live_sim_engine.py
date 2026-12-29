@@ -988,7 +988,8 @@ def flush_batch(changes):
     for uid, code in changes["positions_delete"]:
         by_user.setdefault(uid, []).append(code)
     for uid, codes in by_user.items():
-        u = urllib.parse.quote(f'"{uid}"')
+        # PostgREST eq. 过滤值不能带引号（带引号会按字面量匹配导致 0 行）；in.(...) 内才用引号
+        u = urllib.parse.quote(str(uid), safe="")
         c = urllib.parse.quote(",".join(f'"{x}"' for x in codes))
         deleted = sb_request("DELETE", f"sim_positions?user_id=eq.{u}&ts_code=in.({c})",
                              prefer="return=representation")
@@ -999,9 +1000,9 @@ def flush_batch(changes):
     if changes["trades"]:
         sb_insert("sim_trades", changes["trades"])
     for u in (changes.get("trade_updates") or []):
-        uid_q = urllib.parse.quote(f'"{u["user_id"]}"')
-        code_q = urllib.parse.quote(f'"{u["ts_code"]}"')
-        bd_q = urllib.parse.quote(f'"{u["buy_date"]}"')
+        uid_q = urllib.parse.quote(str(u["user_id"]), safe="")
+        code_q = urllib.parse.quote(str(u["ts_code"]), safe="")
+        bd_q = urllib.parse.quote(str(u["buy_date"]), safe="")
         patch = {k: v for k, v in u.items() if k not in ("user_id", "ts_code", "buy_date")}
         try:
             patched = sb_request(
