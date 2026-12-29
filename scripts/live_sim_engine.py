@@ -9,7 +9,7 @@ ECS 常驻实时模拟盘引擎（A股 · 富途实时热点 + 实时龙头 · �
       · 热点板块成分股实时涨幅/成交额综合分最高 = 富途实时龙头股
       · 实时热点/龙头写入 Supabase live_hot_sectors，供 Streamlit App 展示与选股融合
   - Tushare HTTP 提供全市场历史日线（紧凑 gzip 缓存）、近 3 日热点成分、并购题材、减持公告
-      · 双源融合：Tushare 日线预筛观察池 + 富途实时龙头/热点成分，盘中用富途实时价拼当日 bar 算 5 条件
+      · 双源融合：Tushare 日线预筛观察池 + 富途实时龙头/热点成分，盘中用富途实时价拼当日 bar 算 6 条件
   - Supabase 保存各用户账户/持仓/成交/净值；service_role 绕过 RLS
   - 多用户共享一次行情、按参数签名去重信号、批量读持仓与批量写回：
       REST 请求数 O(1)，与用户数无关，不再每用户重复拉行情和重复计算
@@ -313,7 +313,7 @@ def refresh_daily_data(force=False, hist_compact=None):
         log(f"⚠️ 富途板块清单暂不可用: {str(e)[:100]}")
         plate_targets = (old or {}).get("plate_targets") or []
 
-    # 5) 历史日线预筛观察池（双源融合的 Tushare 侧：仅保留满足 5 条件的股票，
+    # 5) 历史日线预筛观察池（双源融合的 Tushare 侧：仅保留满足 6 条件的股票，
     #    盘中用富途实时价做最终确认；不足时按 MACD 红柱长度补足）
     hc = {"dates": dates, "bars": bars}
     pre = core.screen_compact(hc, pool, set(reduction), check_reduction=True)
@@ -498,6 +498,8 @@ def _sig_key(p):
         int(p.get("year_ma", 250)), int(p.get("half_ma", 120)),
         float(p.get("breakout_pct", 3.0)), int(p.get("min_streak", 3)),
         float(p.get("j_threshold", 80)), bool(p.get("check_reduction", True)),
+        bool(p.get("check_unlock", True)), int(p.get("unlock_days", 180)),
+        float(p.get("max_3day_gain", 7.0)), float(p.get("max_day_gain", 3.0)),
         bool(p.get("include_hot_sectors", True)), bool(p.get("include_leaders", True)),
         bool(p.get("include_ma", True)), int(p.get("resonance_min", 0)),
         bool(p.get("mainline_only", True)), bool(p.get("short_rules", True)),
@@ -561,7 +563,7 @@ def _build_global_live_pool(market, hot_sectors, params):
 
 
 def _screen_global_live(market, pool, quotes, params):
-    """港美股 5 条件实时筛选（东财日线 + 富途实时报价拼当日 bar，无涨跌停口径）"""
+    """港美股 6 条件实时筛选（东财日线 + 富途实时报价拼当日 bar，无涨跌停口径）"""
     global _GLOBAL_BARS_CACHE, _GLOBAL_BARS_TS
     now = time.time()
     if not _GLOBAL_BARS_CACHE or now - _GLOBAL_BARS_TS > 300:
@@ -595,6 +597,10 @@ def _screen_global_live(market, pool, quotes, params):
         ok4, j_val = core.condition4_kdj_arr(highs, lows, closes, j_th)
         if not ok4:
             continue
+        ok6, gain_3d, gain_day = core.condition6_momentum(
+            closes, float(params.get("max_3day_gain", 7.0)), float(params.get("max_day_gain", 3.0)))
+        if not ok6:
+            continue
         src = []
         if info.get("source") == "futu_live":
             src.append("富途实时热点")
@@ -606,6 +612,7 @@ def _screen_global_live(market, pool, quotes, params):
             "code": code, "name": info.get("name") or code,
             "close": q["close"], "ma_desc": ma_desc,
             "macd_streak": streak, "j": float(j_val), "source": " · ".join(src),
+            "gain_3d": gain_3d, "gain_day": gain_day, "unlock_clear": None,
         })
     out.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
     return out
@@ -686,7 +693,7 @@ def build_live_pool(daily, hot_sectors, params):
 
 
 def screen_live_compact(daily, pool, reduction, quotes, params, today):
-    """用「历史截至上一交易日 + 富途今日实时 bar」计算 5 条件（按市场切换日线源）"""
+    """用「历史截至上一交易日 + 富途今日实时 bar」计算 6 条件（按市场切换日线源）"""
     mk = str(params.get("market", "A股"))
     if mk != "A股":
         return _screen_global_live(mk, pool, quotes, params)
@@ -701,9 +708,15 @@ def screen_live_compact(daily, pool, reduction, quotes, params, today):
         "j_threshold": float(params.get("j_threshold", 80)),
     }
     red_set = set(reduction) if params.get("check_reduction", True) else set()
+    unlock_set = set()
+    if params.get("check_unlock", True):
+        unlock_set = core.get_unlock_codes(today, int(params.get("unlock_days", 180)))
+        if unlock_set is None:
+            log(f"⚠️ {today} 未来解禁数据未知，实时筛选停止（不将未知视为通过）")
+            return []
     out = []
     for code, info in pool.items():
-        if code in red_set:
+        if code in red_set or code in unlock_set:
             continue
         q = quotes.get(code)
         if not q:
@@ -725,6 +738,10 @@ def screen_live_compact(daily, pool, reduction, quotes, params, today):
         if not js or js[-1] >= sp["j_threshold"]:
             continue
         j_val = js[-1]
+        ok6, gain_3d, gain_day = core.condition6_momentum(
+            closes, float(params.get("max_3day_gain", 7.0)), float(params.get("max_day_gain", 3.0)))
+        if not ok6:
+            continue
         src = []
         if info.get("source") == "futu_live":
             src.append("富途实时热点")
@@ -738,6 +755,7 @@ def screen_live_compact(daily, pool, reduction, quotes, params, today):
             "code": code, "name": info.get("name") or code,
             "close": q["close"], "ma_desc": ma_desc,
             "macd_streak": streak, "j": j_val, "source": " · ".join(src),
+            "gain_3d": gain_3d, "gain_day": gain_day, "unlock_clear": True,
         })
     out.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
     return out

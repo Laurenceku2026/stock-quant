@@ -254,11 +254,12 @@ def _score_leaders(market, candidates, hot_names=None, index_pct=0.0, news_title
 def screen_global_market(market, *, hot_days=3, topn=15, max_members=30,
                          year_ma=250, half_ma=120, breakout_pct=3.0,
                          min_streak=3, j_threshold=80,
+                         max_3day_gain=7.0, max_day_gain=3.0,
                          include_hot_sectors=True, include_leaders=True,
                          mainline_only=True, allowed_codes=None,
                          hot_members=None, max_candidates=90):
     """
-    港美股 5 条件适配版选股：
+    港美股 6 条件适配版选股：
       ① 年线/半年线（与 A 股同一公式）
       ② 主线/热点板块成分或强势榜（以富途实时热点 + 涨幅/成交额榜为源）
       ③ MACD 红柱连续递增（同一公式）
@@ -310,6 +311,9 @@ def screen_global_market(market, *, hot_days=3, topn=15, max_members=30,
         ok4, j_val = core.condition4_kdj_arr(highs, lows, closes, j_threshold)
         if not ok4:
             return None
+        ok6, gain_3d, gain_day = core.condition6_momentum(closes, max_3day_gain, max_day_gain)
+        if not ok6:
+            return None
         src = []
         if q.get("name") and hot_members and code in hot_members:
             src.append("实时热点板块")
@@ -320,6 +324,7 @@ def screen_global_market(market, *, hot_days=3, topn=15, max_members=30,
             "code": code, "name": q.get("name") or code,
             "close": closes[-1], "ma_desc": ma_desc,
             "macd_streak": streak, "j": float(j_val),
+            "gain_3d": gain_3d, "gain_day": gain_day, "unlock_clear": None,
             "source": " · ".join(src),
             "pct": round(float(q.get("pct") or 0), 2),
         }
@@ -492,6 +497,10 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
                                              closes, float(cfg.get("j_threshold", 80)))
             if not ok4:
                 continue
+            ok6, _, _ = core.condition6_momentum(
+                closes, float(cfg.get("max_3day_gain", 7.0)), float(cfg.get("max_day_gain", 3.0)))
+            if not ok6:
+                continue
             candidates.append((streak, code, hist[-1]["amount"]))
         candidates.sort(reverse=True)
         signals_count += len(candidates)
@@ -530,7 +539,7 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
             trade_log.append({
                 "方向": "买入", "日期": buy_day, "代码": code, "名称": positions[code]["name"],
                 "股数": shares, "价格": round(buy_px, 3),
-                "盈亏": 0, "盈亏%": 0, "原因": f"{market}主线5条件信号",
+                "盈亏": 0, "盈亏%": 0, "原因": f"{market}主线6条件信号",
             })
             bought += 1
 

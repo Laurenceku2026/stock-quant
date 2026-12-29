@@ -2,12 +2,13 @@
 """
 A股热点龙头买点筛选核心（纯标准库，供 Streamlit App 与 GitHub Actions 共用）
 
-5 条件：
-  1. 面临突破 / 站上年线(MA250) / 有效站上半年线(MA120)
+6 条件：
+  1. 面临突破 / 站上年线(MA250)
   2. 前 N 个交易日热点板块成分股/领涨股，或并购题材
-  3. MACD 红柱连续 >= min_streak 日且逐日递增
+  3. MACD 红柱连续 >= min_streak 日且区间内逐日递增
   4. KDJ 的 J < j_threshold
-  5. 近 lookback_days 天内无股东减持(stk_holdertrade, trade_type=DE)
+  5. 过去一段时间无减持公告，且未来 unlock_days 天内无解禁
+  6. 前 3 个交易日累计涨幅 <= max_3day_gain，信号日涨幅 <= max_day_gain
 
 所有阈值均可由调用方传入，App 的「用户选股」与定时任务共用同一套计算。
 """
@@ -56,6 +57,8 @@ _RATE_TS = []
 MAX_QPS = 12.0
 HISTORY_CACHE_TTL = 1800
 _HISTORY_CACHE = {}
+_UNLOCK_CACHE = {}
+LAST_UNLOCK_ERROR = ""
 
 
 def _throttle():
@@ -114,6 +117,35 @@ def tushare_call(api_name, params=None, fields="", token=None, logger=None):
                 logger(f"  ⚠️ {api_name} 请求失败: {str(e)[:100]}")
             time.sleep(0.6 * (attempt + 1))
     return []
+
+
+def tushare_call_checked(api_name, params=None, fields="", token=None, logger=None):
+    """与 tushare_call 相同，但区分“查询成功且无记录”和“查询失败”。返回 (rows, error)。"""
+    tok = TOKEN if token is None else token
+    payload = {"api_name": api_name, "token": tok, "params": params or {}, "fields": fields}
+    body = json.dumps(payload).encode("utf-8")
+    last_error = "未知错误"
+    for attempt in range(3):
+        try:
+            _throttle()
+            req = urllib.request.Request(TUSHARE_API, data=body, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.load(resp)
+            if data.get("code") != 0:
+                last_error = str(data.get("msg") or data.get("error") or f"code={data.get('code')}")
+                if "每分钟" in last_error or "频率" in last_error:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                return [], last_error
+            d = data.get("data") or {}
+            cols, rows = d.get("fields") or [], d.get("items") or []
+            return [dict(zip(cols, r)) for r in rows], ""
+        except Exception as e:
+            last_error = str(e)
+            time.sleep(0.6 * (attempt + 1))
+    if logger:
+        logger(f"  ⚠️ {api_name} 查询失败: {last_error[:120]}")
+    return [], last_error
 
 
 def get_trade_days(end_date=None, token=None, logger=None):
@@ -305,6 +337,48 @@ def get_reduction_codes(buy_date, lookback_days=REDUCTION_LOOKBACK_DAYS, token=N
     return codes
 
 
+def get_unlock_codes(buy_date, forward_days=180, token=None, logger=None):
+    """未来 N 天解禁股票集合；只使用信号日前已公告记录，失败返回 None（不得当作无解禁）。"""
+    global LAST_UNLOCK_ERROR
+    cache_key = (buy_date, int(forward_days), token or TOKEN)
+    cached = _UNLOCK_CACHE.get(cache_key)
+    if cached and time.time() - cached[0] < 1800:
+        return None if cached[1] is None else set(cached[1])
+    end = datetime.strptime(buy_date, "%Y%m%d")
+    start = end + timedelta(days=1)
+    finish = end + timedelta(days=forward_days)
+    segs, cur = [], start
+    while cur <= finish:
+        seg_end = min(cur + timedelta(days=89), finish)
+        segs.append((cur.strftime("%Y%m%d"), seg_end.strftime("%Y%m%d")))
+        cur = seg_end + timedelta(days=1)
+    codes, errors = set(), []
+    for seg in segs:
+        rows, err = tushare_call_checked(
+            "share_float", {"start_date": seg[0], "end_date": seg[1]},
+            "ts_code,ann_date,float_date", token=token, logger=logger,
+        )
+        if err:
+            errors.append(err)
+            continue
+        for r in rows:
+            # 防止使用信号日之后才公告的解禁信息，避免回溯未来函数。
+            if (r.get("ann_date") or "99999999") <= buy_date and (r.get("ts_code") or "").strip():
+                codes.add(r["ts_code"].strip())
+    if errors:
+        LAST_UNLOCK_ERROR = "；".join(errors[:2])
+        result = None
+    else:
+        LAST_UNLOCK_ERROR = ""
+        result = set(codes)
+    _UNLOCK_CACHE[cache_key] = (time.time(), None if result is None else set(result))
+    (logger or log)(
+        f"未来 {forward_days} 天解禁查询失败，已停止筛选" if result is None
+        else f"未来 {forward_days} 天已公告解禁股票 {len(result)} 只"
+    )
+    return result
+
+
 def ema_series(values, n):
     if not values:
         return []
@@ -349,45 +423,50 @@ def kdj_j_series(bars, n=9):
 
 
 def condition1_ma_arr(closes, year_ma=YEAR_MA, half_ma=HALF_YEAR_MA, breakout_near_pct=BREAKOUT_NEAR_PCT):
-    """条件1：面临突破 / 站上年线 / 有效站上半年线（紧凑数组版）"""
+    """条件1：站上年线，或距年线不超过阈值且当日不跌。half_ma 参数仅为兼容旧调用保留。"""
     if len(closes) < year_ma:
         return False, ""
     c, prev = closes[-1], closes[-2]
     ma_y = sum(closes[-year_ma:]) / year_ma
-    ma_h = sum(closes[-half_ma:]) / half_ma
-
     if c > ma_y and (prev <= ma_y or all(x > ma_y for x in closes[-3:])):
         return True, f"站上年线(MA{year_ma}={ma_y:.2f})"
     if c <= ma_y and (ma_y - c) / ma_y <= breakout_near_pct and c >= prev:
         return True, f"面临突破年线(MA{year_ma}={ma_y:.2f})"
-    if c > ma_h and (prev <= ma_h or sum(1 for x in closes[-3:] if x > ma_h) >= 2):
-        return True, f"有效站上半年线(MA{half_ma}={ma_h:.2f})"
-    if c <= ma_h and (ma_h - c) / ma_h <= breakout_near_pct and c >= prev:
-        return True, f"面临突破半年线(MA{half_ma}={ma_h:.2f})"
     return False, ""
 
 
 def condition1_ma(bars, year_ma=YEAR_MA, half_ma=HALF_YEAR_MA, breakout_near_pct=BREAKOUT_NEAR_PCT):
-    """条件1：面临突破 / 站上年线 / 有效站上半年线"""
+    """条件1：面临突破 / 站上年线"""
     return condition1_ma_arr([b["close"] for b in bars], year_ma, half_ma, breakout_near_pct)
 
 
 def condition3_macd(closes, min_streak=MIN_MACD_STREAK):
-    """条件3：MACD 红柱连续 >= min_streak 日，且最近 3 日严格变长"""
+    """条件3：MACD 红柱连续 >= min_streak 日，且整个红柱区间每天严格变长。"""
     hist = macd_hist_series(closes)
-    if len(hist) < 3:
+    if len(hist) < min_streak + 1:
         return False, 0
-    streak = 0
-    for v in reversed(hist):
-        if v > 0:
-            streak += 1
-        else:
-            break
+    start = len(hist)
+    while start > 0 and hist[start - 1] > 0:
+        start -= 1
+    streak = len(hist) - start
     if streak < min_streak:
         return False, 0
-    if hist[-1] > hist[-2] > hist[-3]:
+    red_hist = hist[start:]
+    if all(red_hist[i] > red_hist[i - 1] for i in range(1, len(red_hist))):
         return True, streak
     return False, 0
+
+
+def condition6_momentum(closes, max_3day_gain=7.0, max_day_gain=3.0):
+    """条件6：不含当天的前3日累计涨幅、信号日涨幅均不得超过上限（百分数）。"""
+    if len(closes) < 5 or closes[-4] <= 0 or closes[-2] <= 0:
+        return False, 0.0, 0.0
+    base = closes[-4]              # T-3 收盘
+    prev = closes[-2]              # T-1 收盘
+    today = closes[-1]             # T 收盘/提醒时价格
+    gain_3d = (prev / base - 1.0) * 100.0
+    gain_day = (today / prev - 1.0) * 100.0
+    return (gain_3d <= max_3day_gain + 1e-9 and gain_day <= max_day_gain + 1e-9), gain_3d, gain_day
 
 
 def condition4_kdj_arr(highs, lows, closes, j_threshold=KDJ_J_THRESHOLD, n=9):
@@ -415,12 +494,24 @@ def screen(
     min_streak=MIN_MACD_STREAK,
     j_threshold=KDJ_J_THRESHOLD,
     check_reduction=True,
+    check_unlock=True,
+    unlock_days=180,
+    unlock_codes=None,
+    max_3day_gain=7.0,
+    max_day_gain=3.0,
 ):
     results = []
+    if check_unlock and unlock_codes is None:
+        dates = [bars[-1]["date"] for bars in hist.values() if bars]
+        unlock_codes = get_unlock_codes(max(dates)) if dates else None
+    if check_unlock and unlock_codes is None:
+        return results
     for code, bars in hist.items():
         if len(bars) < year_ma:
             continue
         if check_reduction and code in reduction_codes:
+            continue
+        if check_unlock and code in unlock_codes:
             continue
         closes = [b["close"] for b in bars]
         ok1, ma_desc = condition1_ma(bars, year_ma, half_ma, breakout_near_pct)
@@ -431,6 +522,9 @@ def screen(
             continue
         ok4, j_val = condition4_kdj(bars, j_threshold)
         if not ok4:
+            continue
+        ok6, gain_3d, gain_day = condition6_momentum(closes, max_3day_gain, max_day_gain)
+        if not ok6:
             continue
         info = pool[code]
         source = []
@@ -447,6 +541,9 @@ def screen(
             "ma_desc": ma_desc,
             "macd_streak": streak,
             "j": j_val,
+            "gain_3d": gain_3d,
+            "gain_day": gain_day,
+            "unlock_clear": True,
             "source": " · ".join(source),
         })
     results.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
@@ -457,18 +554,24 @@ def screen_compact(hist_compact, pool, reduction_codes, *,
                    year_ma=YEAR_MA, half_ma=HALF_YEAR_MA,
                    breakout_near_pct=BREAKOUT_NEAR_PCT,
                    min_streak=MIN_MACD_STREAK, j_threshold=KDJ_J_THRESHOLD,
-                   check_reduction=True):
+                   check_reduction=True, check_unlock=True, unlock_days=180,
+                   unlock_codes=None, max_3day_gain=7.0, max_day_gain=3.0):
     """
-    紧凑历史缓存版 5 条件筛选（与 screen 等价，供 ECS 引擎每日预筛与盘中复用）。
+    紧凑历史缓存版 6 条件筛选（与 screen 等价，供 ECS 引擎每日预筛与盘中复用）。
     hist_compact: {"dates": [...], "bars": {code: array/list, 每根5个float: o,h,l,c,v}}
     """
     dates = hist_compact.get("dates") or []
     bars_all = hist_compact.get("bars") or {}
     last_date = dates[-1] if dates else ""
     red_set = set(reduction_codes) if check_reduction else set()
+    if check_unlock and unlock_codes is None:
+        signal_date = dates[-2] if len(dates) >= 2 and dates[-1] >= today_str_compact() else last_date
+        unlock_codes = get_unlock_codes(signal_date, unlock_days) if signal_date else None
+    if check_unlock and unlock_codes is None:
+        return results
     results = []
     for code, info in pool.items():
-        if code in red_set:
+        if code in red_set or (check_unlock and code in unlock_codes):
             continue
         arr = bars_all.get(code)
         if not arr:
@@ -490,6 +593,9 @@ def screen_compact(hist_compact, pool, reduction_codes, *,
         js = kdj_j_arr(highs, lows, closes, 9)
         if not js or js[-1] >= j_threshold:
             continue
+        ok6, gain_3d, gain_day = condition6_momentum(closes, max_3day_gain, max_day_gain)
+        if not ok6:
+            continue
         source = []
         if info.get("hot_sectors"):
             source.append("热点:" + "/".join(sorted(info["hot_sectors"])[:2]))
@@ -501,6 +607,7 @@ def screen_compact(hist_compact, pool, reduction_codes, *,
             "code": code, "name": info.get("name") or code.split(".")[0],
             "close": closes[-1], "ma_desc": ma_desc,
             "macd_streak": streak, "j": js[-1], "source": " · ".join(source),
+            "gain_3d": gain_3d, "gain_day": gain_day, "unlock_clear": True,
         })
     results.sort(key=lambda x: (x["macd_streak"], x["close"]), reverse=True)
     return results
@@ -549,13 +656,14 @@ def build_wechat_message(buy_date, results, max_items=10):
     lines = [
         f"### 🎯 {buy_date} 热点龙头买点提醒（{len(results)}只）",
         "",
-        "同时满足：站上/面临突破年线或有效站上半年线 · 前3日热点或并购题材 · MACD红柱连续≥3日递增 · J<80 · 半年内无减持",
+        "同时满足：站上/面临突破年线 · 前3日热点或并购题材 · MACD红柱连续≥3日且整段逐日递增 · J<80 · 过去半年无减持且未来半年无解禁 · 前3日涨幅≤7%、当日涨幅≤3%",
         "",
     ]
     for i, r in enumerate(results[:max_items], 1):
         lines.append(
             f"**{i}. {r['name']}（{r['code']}）** ¥{r['close']:.2f}\n"
             f"> {r['ma_desc']}｜MACD红柱连{r['macd_streak']}日递增｜J={r['j']:.1f}\n"
+            f"> 前3日{r.get('gain_3d', 0):+.2f}%｜当日{r.get('gain_day', 0):+.2f}%｜未来半年无已公告解禁\n"
             f"> {r['source']}"
         )
     lines.append("\n---\n*仅供研究参考，不构成投资建议*")

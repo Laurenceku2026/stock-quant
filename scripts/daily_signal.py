@@ -4,11 +4,12 @@
 
 候选池：近3日热点板块 TOP15 成分/领涨股 + 并购题材
 筛选条件（与 App「用户选股」共用 scripts/signal_core.py）：
-  1. 面临突破 / 站上年线(MA250) / 有效站上半年线(MA120)
+  1. 面临突破 / 站上年线(MA250)
   2. 买入当天前 3 个交易日的热点板块成分股/领涨股，或有并购题材
-  3. MACD 红柱连续 >=3 个交易日，且每天长度都比前一天长
+  3. MACD 红柱连续 >=3 个交易日，且整个红柱区间每天长度都比前一天长
   4. KDJ 的 J 值 < 80
-  5. 买入当天前半年内无股东减持公告（stk_holdertrade, trade_type=DE）
+  5. 买入当天前半年内无股东减持公告，且未来半年无已公告解禁（share_float）
+  6. 不含当天的前3日累计涨幅 <=7%，当日涨幅 <=3%
 
 推送对象：
   - Supabase 表 public.user_wechat_push 中所有 enabled=true 的用户 SendKey
@@ -106,7 +107,7 @@ def main():
         return
 
     if args.test_push:
-        # 测试推送：完整内容（十大财经新闻 + 市场主线 + 热点板块 + 10大龙头 + 5条件选股）
+        # 测试推送：完整内容（十大财经新闻 + 市场主线 + 热点板块 + 10大龙头 + 6条件选股）
         users = wd.get_subscribed_users()
         if ADMIN_SENDKEY:
             users = list(users) + [{"user_id": "__admin__", "sendkey": ADMIN_SENDKEY}]

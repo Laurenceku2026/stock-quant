@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """
-历史回溯模拟盘（纯标准库，复用 signal_core 的候选池 / 日线 / 5 条件筛选）
+历史回溯模拟盘（纯标准库，复用 signal_core 的候选池 / 日线 / 6 条件筛选）
 
 与「用户选股」「ECS 实时监控」共用同一套可输入预设：
-  - 5 条件选股 + 只做主线龙头（由 Stock_app.run_simulator 过滤候选池）
+  - 6 条件选股 + 只做主线龙头（由 Stock_app.run_simulator 过滤候选池）
   - 短线买卖规则：高开分笔卖 / 站不稳均价线卖 / 次日不涨停 / 放量滞涨 / J 高位回落 / 硬止损止盈 / 到期
   - T+1，买入按次日开盘价（可选信号日收盘价），计入滑点/佣金/印花税
   - 100 股一手，单票仓位上限 + 单笔风险 <= 总资金 3%
@@ -47,6 +47,8 @@ DEFAULT_SCREEN_PARAMS = {
     "min_streak": core.MIN_MACD_STREAK,
     "j_threshold": core.KDJ_J_THRESHOLD,
     "check_reduction": True,
+    "check_unlock": True, "unlock_days": 180,
+    "max_3day_gain": 7.0, "max_day_gain": 3.0,
 }
 
 
@@ -59,17 +61,22 @@ def _sell_cost(amount, p):
 
 
 def pick_signals(hist, pool, reduction_codes, trade_date, screen_params=None, max_items=10):
-    """用截至 trade_date 之前（不含当日）的数据挑选符合 5 条件的股票"""
+    """用截至 trade_date 之前（不含当日）的数据挑选符合 6 条件的股票"""
     sp = dict(DEFAULT_SCREEN_PARAMS)
     if screen_params:
         sp.update(screen_params)
     year_ma = int(sp["year_ma"])
+    unlock_set = set()
+    if sp.get("check_unlock", True):
+        unlock_set = core.get_unlock_codes(trade_date, int(sp.get("unlock_days", 180)))
+        if unlock_set is None:
+            return []
     out = []
     for code, bars in hist.items():
         past = [b for b in bars if b["date"] < trade_date]
         if len(past) < year_ma:
             continue
-        if sp["check_reduction"] and code in reduction_codes:
+        if (sp["check_reduction"] and code in reduction_codes) or code in unlock_set:
             continue
         closes = [b["close"] for b in past]
         ok1, ma_desc = core.condition1_ma(
@@ -83,6 +90,10 @@ def pick_signals(hist, pool, reduction_codes, trade_date, screen_params=None, ma
         ok4, j_val = core.condition4_kdj(past, float(sp["j_threshold"]))
         if not ok4:
             continue
+        ok6, gain_3d, gain_day = core.condition6_momentum(
+            closes, float(sp.get("max_3day_gain", 7.0)), float(sp.get("max_day_gain", 3.0)))
+        if not ok6:
+            continue
         info = pool.get(code, {})
         out.append({
             "code": code,
@@ -91,6 +102,7 @@ def pick_signals(hist, pool, reduction_codes, trade_date, screen_params=None, ma
             "ma_desc": ma_desc,
             "macd_streak": streak,
             "j": j_val,
+            "gain_3d": gain_3d, "gain_day": gain_day, "unlock_clear": True,
             "source": " · ".join(
                 ([("热点:" + "/".join(sorted(info.get("hot_sectors") or set())[:2]))]
                  if info.get("hot_sectors") else [])

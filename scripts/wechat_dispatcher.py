@@ -2,7 +2,7 @@
 """
 统一微信推送调度：ECS 准时推送 + GitHub Actions 兜底共用，靠 Supabase wechat_push_log 去重。
 
-推送内容：十大财经新闻 + 市场主线总结 + 热点板块 + 10大龙头股 + 用户5条件选股结果。
+推送内容：十大财经新闻 + 市场主线总结 + 热点板块 + 10大龙头股 + 用户6条件选股结果。
 """
 
 import json
@@ -94,7 +94,7 @@ def mark_log(user_id, push_date, slot, status="ok"):
 
 def build_full_message(mainline, results=None, buy_date="", include_news=True):
     """
-    合并推送内容：十大财经新闻 + 市场主线 + 热点板块 + 10大龙头股 + 5条件选股结果
+    合并推送内容：十大财经新闻 + 市场主线 + 热点板块 + 10大龙头股 + 6条件选股结果
     mainline 可传 mainline_core.analyze() 的完整 dict 或 Supabase live_mainline 行
     """
     if not mainline:
@@ -104,15 +104,15 @@ def build_full_message(mainline, results=None, buy_date="", include_news=True):
     lines.append("")
     lines.append("---")
     lines.append("")
-    lines.append(f"### 🎯 5条件用户选股（信号日 {buy_date or mainline.get('date', '')}）")
+    lines.append(f"### 🎯 6条件用户选股（信号日 {buy_date or mainline.get('date', '')}）")
     lines.append("")
     if results:
-        lines.append(f"共 {len(results)} 只同时满足：站上/面临突破年线或有效站上半年线 · 前3日热点或并购 · MACD红柱连续≥3日递增 · J<80 · 半年内无减持")
+        lines.append(f"共 {len(results)} 只同时满足：站上/面临突破年线 · 前3日热点或并购 · MACD红柱连续≥3日且整段逐日递增 · J<80 · 过去半年无减持且未来半年无解禁 · 前3日涨幅≤7%、当日涨幅≤3%")
         lines.append("")
         for i, r in enumerate(results[:10], 1):
             lines.append(
                 f"**{i}. {r['name']}（{r['code']}）** ¥{r['close']:.2f}\n"
-                f"> {r['ma_desc']}｜MACD红柱连{r['macd_streak']}日递增｜J={r['j']:.1f}｜{r['source']}"
+                f"> {r['ma_desc']}｜MACD红柱连{r['macd_streak']}日递增｜J={r['j']:.1f}｜前3日{r.get('gain_3d', 0):+.2f}%｜当日{r.get('gain_day', 0):+.2f}%｜{r['source']}"
             )
             lines.append("")
     else:
@@ -129,7 +129,7 @@ def build_full_message(mainline, results=None, buy_date="", include_news=True):
 
 
 def _run_screen():
-    """复用 signal_core 计算 5 条件选股结果（轻量，异常降级为空）"""
+    """复用 signal_core 计算 6 条件选股结果（轻量，异常降级为空）"""
     try:
         trade_days = core.get_trade_days()
         pool = core.build_candidate_pool(trade_days)
@@ -139,7 +139,7 @@ def _run_screen():
         reduction = core.get_reduction_codes(trade_days[-1])
         return core.screen(hist, pool, reduction), trade_days[-1]
     except Exception as e:
-        log(f"⚠️ 5条件选股计算失败（本次仅推送主线/新闻/热点）: {str(e)[:120]}")
+        log(f"⚠️ 6条件选股计算失败（本次仅推送主线/新闻/热点）: {str(e)[:120]}")
         return [], ""
 
 
@@ -179,7 +179,7 @@ def dispatch_slot(slot, dry_run=False, include_screen=True, force=False):
         ok, msg = core.send_wechat(key, title, desp, logger=log)
         mark_log(u["user_id"], today, slot, "ok" if ok else "fail")
         ok_cnt += 1 if ok else 0
-    log(f"[{slot}] 推送完成: {ok_cnt}/{len(pending)} 成功（内容：十大新闻+市场主线+热点板块+10大龙头+5条件选股）")
+    log(f"[{slot}] 推送完成: {ok_cnt}/{len(pending)} 成功（内容：十大新闻+市场主线+热点板块+10大龙头+6条件选股）")
     return ok_cnt, len(pending)
 
 
