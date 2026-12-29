@@ -2587,18 +2587,20 @@ def sign_up(email: str, password: str) -> tuple:
 
 def ensure_user_settings(user_id: str, email: str, access_token: str = None) -> bool:
     """
-    确保用户有设置记录（user_settings表）
-    如果不存在则自动创建
-    返回: True=成功，False=失败
+    确保用户有设置记录（user_settings表）。
+    只允许在“确认记录不存在”时创建；读取异常绝不按免费用户重建。
+    返回: True=已有或创建成功，False=失败
     """
     try:
         headers = get_supabase_headers(use_secret=True)
-        check_url = f"{SUPABASE_URL}/rest/v1/user_settings?user_id=eq.{user_id}"
+        check_url = f"{SUPABASE_URL}/rest/v1/user_settings?user_id=eq.{user_id}&select=user_id"
         check_response = requests.get(check_url, headers=headers, timeout=(5, 10))
-        
-        if check_response.status_code == 200 and check_response.json():
+        if check_response.status_code != 200:
+            print(f"读取用户设置失败，停止初始化: HTTP {check_response.status_code}")
+            return False
+        if check_response.json():
             return True
-        
+
         settings_data = {
             "user_id": user_id,
             "email": email,
@@ -2606,13 +2608,24 @@ def ensure_user_settings(user_id: str, email: str, access_token: str = None) -> 
             "free_trials_remaining": FREE_TRIAL_LIMIT,
             "created_at": datetime.now().isoformat()
         }
-        
         insert_url = f"{SUPABASE_URL}/rest/v1/user_settings"
-        insert_response = requests.post(insert_url, headers=headers, json=settings_data)
-        
-        return insert_response.status_code in [200, 201, 204]
+        insert_headers = {
+            **headers,
+            "Prefer": "resolution=ignore-duplicates,return=minimal",
+        }
+        insert_response = requests.post(
+            insert_url, headers=insert_headers, json=settings_data, timeout=(5, 10)
+        )
+        # 并发登录时另一个请求可能已经创建；ignore-duplicates 不会覆盖其订阅字段。
+        if insert_response.status_code in [200, 201, 204]:
+            return True
+        if insert_response.status_code == 409:
+            verify = requests.get(check_url, headers=headers, timeout=(5, 10))
+            return verify.status_code == 200 and bool(verify.json())
+        print(f"创建用户设置失败: HTTP {insert_response.status_code}")
+        return False
     except Exception as e:
-        print(f"确保用户设置失败: {e}")
+        print(f"确保用户设置失败: {str(e)[:160]}")
         return False
 
 
@@ -2620,11 +2633,14 @@ def _finish_login_bookkeeping(user_id: str, user_email: str, access_token: str) 
     """登录后的非关键记录放在后台执行，不阻塞用户进入系统。"""
     try:
         if ensure_user_settings(user_id, user_email, access_token):
-            update_user_profile(
-                user_id,
-                {"last_sign_in_at": datetime.now().isoformat()},
-                access_token,
-            )
+            # 此线程的用户身份已由登录 Auth 验证，直接补写登录时间，不访问 Streamlit session。
+            headers = get_supabase_headers(use_secret=True)
+            requests.patch(
+                f"{SUPABASE_URL}/rest/v1/user_settings?user_id=eq.{user_id}",
+                headers=headers,
+                json={"last_sign_in_at": datetime.now().isoformat()},
+                timeout=(5, 10),
+            ).raise_for_status()
     except Exception as e:
         print(f"登录后资料更新失败（不影响登录）: {str(e)[:160]}")
 
@@ -2977,35 +2993,44 @@ def get_user_profile(user_id: str, access_token: str = None) -> dict:
     try:
         headers = get_supabase_headers(use_secret=True)
         url = f"{SUPABASE_URL}/rest/v1/user_settings?user_id=eq.{user_id}"
-        response = requests.get(url, headers=headers)
-        
-        if response.status_code == 200 and response.json():
-            data = response.json()[0]
+        response = requests.get(url, headers=headers, timeout=(5, 10))
+
+        if response.status_code != 200:
+            print(f"读取用户资料失败，不重建账号: HTTP {response.status_code}")
+            return {
+                "subscription_tier": "free",
+                "free_trials_remaining": FREE_TRIAL_LIMIT,
+                "subscription_expires_at": None,
+                "last_sign_in_at": None,
+                "_read_error": True,
+            }
+
+        rows = response.json()
+        if rows:
+            data = rows[0]
             return {
                 "subscription_tier": data.get("subscription_tier", "free"),
                 "free_trials_remaining": data.get("free_trials_remaining", FREE_TRIAL_LIMIT),
                 "subscription_expires_at": data.get("subscription_expires_at"),
                 "last_sign_in_at": data.get("last_sign_in_at")
             }
-        else:
-            email = st.session_state.user_email if hasattr(st.session_state, 'user_email') else "unknown"
-            settings_data = {
-                "user_id": user_id,
-                "email": email,
-                "subscription_tier": "free",
-                "free_trials_remaining": FREE_TRIAL_LIMIT,
-                "created_at": datetime.now().isoformat()
-            }
-            insert_url = f"{SUPABASE_URL}/rest/v1/user_settings"
-            insert_response = requests.post(insert_url, headers=headers, json=settings_data)
-            print(f"创建 user_settings: {insert_response.status_code}")
-            
+
+        # 仅当成功查询且确认无记录时，才创建免费账号；异常绝不触发创建。
+        email = st.session_state.get("user_email", "unknown")
+        if ensure_user_settings(user_id, email):
             return {
                 "subscription_tier": "free",
                 "free_trials_remaining": FREE_TRIAL_LIMIT,
                 "subscription_expires_at": None,
                 "last_sign_in_at": None
             }
+        return {
+            "subscription_tier": "free",
+            "free_trials_remaining": FREE_TRIAL_LIMIT,
+            "subscription_expires_at": None,
+            "last_sign_in_at": None,
+            "_read_error": True,
+        }
     except Exception as e:
         print(f"获取用户资料失败: {e}")
     
@@ -9714,6 +9739,8 @@ def render_sidebar():
             except (ValueError, TypeError):
                 remaining = 0
 
+            if profile.get("_read_error"):
+                st.warning("暂时无法读取订阅状态，请刷新页面重试；这不代表您的订阅已降级。")
             tier_display = "💎 专业版" if tier == "pro" else "🔒 免费版"
             remaining_display = "∞" if remaining == -1 else str(remaining)
 
