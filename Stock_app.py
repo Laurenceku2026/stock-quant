@@ -9747,8 +9747,8 @@ def render_sidebar():
             st.markdown(f"""
             <div class="sidebar-user-info">
                 <strong>👤 {username}</strong><br>
-                📋 {t()['subscription']}: {tier_display}<br>
-                🎫 {t()['remaining']}: {remaining_display}
+            📋 {t()['subscription']}: {tier_display}
+            {f"<br>🎫 {t()['remaining']}: {remaining_display}" if tier != "pro" else ""}
             </div>
             """, unsafe_allow_html=True)
 
