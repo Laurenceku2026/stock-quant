@@ -347,24 +347,39 @@ def get_unlock_codes(buy_date, forward_days=180, token=None, logger=None):
     end = datetime.strptime(buy_date, "%Y%m%d")
     start = end + timedelta(days=1)
     finish = end + timedelta(days=forward_days)
-    segs, cur = [], start
-    while cur <= finish:
-        seg_end = min(cur + timedelta(days=89), finish)
-        segs.append((cur.strftime("%Y%m%d"), seg_end.strftime("%Y%m%d")))
-        cur = seg_end + timedelta(days=1)
     codes, errors = set(), []
-    for seg in segs:
+
+    def fetch_range(range_start, range_end):
         rows, err = tushare_call_checked(
-            "share_float", {"start_date": seg[0], "end_date": seg[1]},
+            "share_float", {"start_date": range_start, "end_date": range_end},
             "ts_code,ann_date,float_date", token=token, logger=logger,
         )
         if err:
             errors.append(err)
-            continue
+            return
+        # 官方单次上限 10000 条；达到上限时继续二分，避免半年数据被静默截断。
+        if len(rows) >= 10000 and range_start < range_end:
+            mid_dt = datetime.strptime(range_start, "%Y%m%d")
+            end_dt = datetime.strptime(range_end, "%Y%m%d")
+            mid = (mid_dt + (end_dt - mid_dt) / 2).strftime("%Y%m%d")
+            if mid < range_end:
+                fetch_range(range_start, mid)
+                fetch_range((datetime.strptime(mid, "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d"), range_end)
+                return
+            errors.append("单日解禁记录达到 10000 条上限，无法确认完整性")
+            return
         for r in rows:
             # 防止使用信号日之后才公告的解禁信息，避免回溯未来函数。
             if (r.get("ann_date") or "99999999") <= buy_date and (r.get("ts_code") or "").strip():
                 codes.add(r["ts_code"].strip())
+
+    segments, cur = [], start
+    while cur <= finish:
+        seg_end = min(cur + timedelta(days=29), finish)
+        segments.append((cur.strftime("%Y%m%d"), seg_end.strftime("%Y%m%d")))
+        cur = seg_end + timedelta(days=1)
+    with ThreadPoolExecutor(max_workers=min(6, len(segments))) as ex:
+        list(ex.map(lambda seg: fetch_range(*seg), segments))
     if errors:
         LAST_UNLOCK_ERROR = "；".join(errors[:2])
         result = None

@@ -6111,6 +6111,9 @@ def run_user_screener(
     if len(trade_days) < max(year_ma + 15, 100):
         return [], {"error": f"交易日不足（仅 {len(trade_days)} 天）"}
     buy_date = trade_days[-1]
+    # 解禁查询与热点/日线准备并行，避免把数分钟等待串行叠加。
+    unlock_pool = ThreadPoolExecutor(max_workers=1) if check_unlock else None
+    unlock_future = unlock_pool.submit(core.get_unlock_codes, buy_date, unlock_days) if unlock_pool else None
 
     resonance_sectors = None
     if resonance_min > 0:
@@ -6121,6 +6124,8 @@ def run_user_screener(
             resonance_sectors = None
 
     if not (include_hot_sectors or include_leaders or include_ma):
+        if unlock_pool:
+            unlock_pool.shutdown(wait=False)
         return [], {"error": "请至少勾选一种候选范围"}
 
     pool = core.build_candidate_pool(
@@ -6178,6 +6183,8 @@ def run_user_screener(
         futu_live_count = len(pool)
 
     if not pool:
+        if unlock_pool:
+            unlock_pool.shutdown(wait=False)
         return [], {"error": "候选池为空，请检查 Tushare 数据或放宽参数"}
 
     hist_days = max(core.HISTORY_TRADING_DAYS, year_ma + 15)
@@ -6186,6 +6193,9 @@ def run_user_screener(
         core.get_reduction_codes(buy_date, lookback_days=reduction_days)
         if check_reduction else set()
     )
+    unlock_codes = unlock_future.result() if unlock_future else set()
+    if unlock_pool:
+        unlock_pool.shutdown(wait=False)
     results = core.screen(
         hist, pool, reduction_codes,
         year_ma=year_ma,
@@ -6196,6 +6206,7 @@ def run_user_screener(
         check_reduction=check_reduction,
         check_unlock=check_unlock,
         unlock_days=unlock_days,
+        unlock_codes=unlock_codes,
         max_3day_gain=max_3day_gain,
         max_day_gain=max_day_gain,
     )
