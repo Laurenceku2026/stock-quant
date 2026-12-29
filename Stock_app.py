@@ -5959,7 +5959,7 @@ _STRATEGY_NUM_BOUNDS = {
     "start_cash": (1000.0, 10000000.0, False), "max_positions": (1, 20, True),
     "position_pct": (0.05, 1.00, False), "max_new_per_day": (1, 10, True),
     "slippage_pct": (0.0, 0.010, False), "commission_rate": (0.0, 0.005, False),
-    "stamp_tax_rate": (0.0, 0.005, False), "sim_days": (10, 250, True),
+    "stamp_tax_rate": (0.0, 0.005, False), "sim_days": (10, 1000, True),
 }
 
 
@@ -6096,7 +6096,7 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
                                       format_func=lambda x: "次日开盘价" if x == "next_open" else "信号日收盘价",
                                       key=k("buy_on"))
                 t_plus_1 = st.checkbox("T+1 限制（A股）", bool(d["t_plus_1"]), key=k("tplus1")) if is_a else False
-                sim_days = st.number_input("模拟交易日数", 10, 250, int(d["sim_days"]), key=k("days")) if show_backtest_days else int(d["sim_days"])
+                sim_days = st.number_input("模拟交易日数", 10, 1000, int(d["sim_days"]), key=k("days")) if show_backtest_days else int(d["sim_days"])
             st.caption(f"🕒 {prof['trade_hours']} ｜ {prof['cost_desc']}")
     else:
         start_cash, max_positions, position_pct = float(d["start_cash"]), int(d["max_positions"]), float(d["position_pct"])
@@ -6246,15 +6246,33 @@ def run_simulator(screen_kwargs, sim_kwargs):
     import sim_trader
 
     end = datetime.now()
-    start = end - timedelta(days=1000)
+    start_date = str(sim_kwargs.get("start_date") or "").strip()
+    end_date = str(sim_kwargs.get("end_date") or "").strip()
+    cal_end = end_date or end.strftime("%Y%m%d")
+    try:
+        cal_end_dt = datetime.strptime(cal_end, "%Y%m%d")
+    except Exception:
+        cal_end_dt = end
+    cal_start = min(end, cal_end_dt) - timedelta(days=1000)
+    warmup = int(screen_kwargs["year_ma"]) + int(sim_kwargs["sim_days"]) + 60
+    cal_start = min(cal_start, cal_end_dt - timedelta(days=warmup))
+    if start_date:
+        try:
+            cal_start = min(cal_start, datetime.strptime(start_date, "%Y%m%d") - timedelta(days=warmup))
+        except Exception:
+            pass
     cal_rows = core.tushare_call(
         "trade_cal",
-        {"exchange": "SSE", "start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d"), "is_open": "1"},
+        {"exchange": "SSE", "start_date": cal_start.strftime("%Y%m%d"), "end_date": cal_end, "is_open": "1"},
         "cal_date",
     )
     trade_days = sorted({r["cal_date"] for r in cal_rows if r.get("cal_date")})
-    if len(trade_days) < int(screen_kwargs["year_ma"]) + int(sim_kwargs["sim_days"]) + 10:
-        return {"error": "交易日数据不足，请降低年线天数或模拟交易日数"}
+    if len(trade_days) < int(screen_kwargs["year_ma"]) + 10:
+        return {"error": "交易日数据不足，请缩短回溯区间或降低年线天数"}
+    sim_dates = [d for d in trade_days if (not start_date or d >= start_date) and (not end_date or d <= end_date)]
+    if len(sim_dates) < 10:
+        return {"error": "所选回溯区间交易日不足 10 天，请放宽起止日期"}
+    sim_kwargs = {**sim_kwargs, "sim_days": len(sim_dates)}
 
     resonance_sectors = None
     if screen_kwargs.get("resonance_min", 0) > 0:
@@ -6297,6 +6315,7 @@ def run_simulator(screen_kwargs, sim_kwargs):
     )
     return sim_trader.run_simulation(
         trade_days, pool, hist, reduction_codes,
+        sim_dates=sim_dates,
         sim_params={**sim_kwargs, **{k: v for k, v in screen_kwargs.items()
                                     if k in ("short_rules", "sell_high_open_1_pct", "sell_high_open_2_pct",
                                              "sell_turnover_pct", "sell_stall_pct", "sell_j_high",
@@ -6545,13 +6564,44 @@ def render_live_sim():
 
 
 def render_backtest_sim():
-    """历史回溯 Tab：跑过去 N 个交易日，用于快速验证参数（按市场切换口径）"""
+    """历史回溯 Tab：可输入任意过往起止日期（默认近半年），按市场口径验证参数"""
     mk = render_market_selector("backtest", compact=True)
     prof = mp.get_profile(mk)
     st.markdown(f"### 📈 历史回溯模拟（{mk}）")
-    st.caption(f"用与「用户选股 / 实时监控」完全相同的 5 条件 + 短线买卖规则回测过去 N 个交易日；{mk}口径：{prof['cost_desc']}；信号用 T-1 收盘数据，买入按次日开盘")
-    cfg = render_strategy_settings("back", screen_expanded=False, rules_expanded=True, risk_expanded=True, show_backtest_days=True)
-    render_short_term_rules_panel(rules=cfg)
+    st.caption(f"用与「用户选股 / 实时监控」完全相同的 5 条件 + 短线买卖规则回测指定过往区间（默认近半年）；{mk}口径：{prof['cost_desc']}；信号用 T-1 收盘数据，买入按次日开盘")
+
+    # 回溯时间区间：预设半年，用户可自由输入任意过往起止日期
+    today = datetime.now().date()
+    default_start = today - timedelta(days=180)
+    date_key = f"back_{mk}_date_range"
+    if date_key not in st.session_state:
+        st.session_state[date_key] = (default_start, today)
+    st.markdown("#### 🕒 回溯时间区间（预设近半年，可修改）")
+    d1, d2, d3 = st.columns([1, 2, 2], vertical_alignment="center")
+    with d1:
+        st.caption("起止日期可自行输入")
+    with d2:
+        dates = st.date_input("模拟过往时间", value=st.session_state[date_key],
+                              min_value=datetime(2020, 1, 1).date(), max_value=today,
+                              key=date_key)
+    if isinstance(dates, (tuple, list)) and len(dates) == 2:
+        start_d, end_d = dates
+    else:
+        start_d, end_d = default_start, today
+    if start_d > end_d:
+        st.error("起始日期不能晚于结束日期，请重新选择")
+        return
+    span = (end_d - start_d).days + 1
+    est_days = max(10, min(1000, int(round(span * 5 / 7))))
+    with d3:
+        st.info(f"**{start_d} ~ {end_d}** ｜ {span} 个自然日（约 {est_days} 个交易日）")
+
+    cfg = render_strategy_settings("back", screen_expanded=False, rules_expanded=True, risk_expanded=True, show_backtest_days=False)
+    cfg["start_date"] = start_d.strftime("%Y%m%d")
+    cfg["end_date"] = end_d.strftime("%Y%m%d")
+    cfg["sim_days"] = est_days
+    st.session_state["back_cfg"] = cfg
+    render_short_term_rules_panel(rules=cfg, market=mk)
 
     col_run, col_note = st.columns([1, 4], vertical_alignment="center")
     with col_run:
@@ -6573,6 +6623,12 @@ def render_backtest_sim():
 
     res = st.session_state.get("sim_result")
     if not res:
+        return
+    run_cfg = st.session_state.get("sim_params") or {}
+    if (run_cfg.get("start_date") != cfg["start_date"]
+            or run_cfg.get("end_date") != cfg["end_date"]
+            or run_cfg.get("market") != mk):
+        st.info("回溯时间区间或市场已变更，请重新点击「▶️ 运行模拟盘」刷新结果。")
         return
     if res.get("error"):
         st.warning(f"模拟盘未完成：{res['error']}")

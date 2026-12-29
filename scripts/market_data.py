@@ -350,7 +350,15 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
     half_ma = int(cfg.get("half_ma", 120))
     sim_days = int(cfg.get("sim_days", 60))
     start_cash = float(cfg.get("start_cash", 50000))
-    lookback = max(year_ma + 20, 280)
+    start_date = str(cfg.get("start_date") or "").strip()
+    end_date = str(cfg.get("end_date") or "").strip()
+    end_offset = 0
+    if end_date:
+        try:
+            end_offset = max(0, (datetime.now().date() - datetime.strptime(end_date, "%Y%m%d").date()).days)
+        except Exception:
+            end_date = ""
+    lookback = min(2500, max(year_ma + 20, 280) + end_offset + 30)
     allowed = set(str(x) for x in (allowed_codes or []))
 
     quotes = {}
@@ -373,9 +381,15 @@ def run_global_simulation(market, cfg, allowed_codes=None, hot_members=None):
     if not bars_map:
         return {"error": f"{market}日线数据获取失败"}
     dates = sorted({b["date"] for bars in bars_map.values() for b in bars})
-    if len(dates) < year_ma + sim_days + 5:
-        return {"error": f"{market}历史交易日不足（{len(dates)}天），请降低年线或模拟天数"}
-    trade_days = dates[-(sim_days + 1):]
+    if len(dates) < year_ma + 5:
+        return {"error": f"{market}历史交易日不足（{len(dates)}天），请降低年线天数"}
+    if end_date:
+        dates = [d for d in dates if d <= end_date]
+    if start_date:
+        dates = [d for d in dates if d >= start_date]
+    if len(dates) < 10:
+        return {"error": f"{market}所选区间交易日不足（{len(dates)}天），请放宽起止日期"}
+    trade_days = dates if (start_date or end_date) else dates[-(sim_days + 1):]
 
     cash = start_cash
     positions = {}

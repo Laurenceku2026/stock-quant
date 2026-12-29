@@ -117,6 +117,7 @@ def run_simulation(
     sim_params=None,
     screen_params=None,
     logger=None,
+    sim_dates=None,
 ):
     """执行模拟盘，返回绩效指标、净值曲线、交易明细、当前持仓"""
     p = dict(DEFAULT_SIM_PARAMS)
@@ -147,7 +148,7 @@ def run_simulation(
     single_risk = float(p.get("single_risk_pct", 3.0))
 
     all_days = list(trade_days)
-    sim_date_list = all_days[-sim_days:]
+    sim_date_list = list(sim_dates) if sim_dates else all_days[-sim_days:]
     if len(all_days) < int(sp["year_ma"]) + 5:
         return {"error": "交易日不足，无法计算年线"}
 
