@@ -350,8 +350,10 @@ def _on_market_change(widget_key):
     for k in list(st.session_state.keys()):
         if k.startswith("_mkt_pick_"):
             st.session_state[k] = new_mk
-    for k in ("scr_results", "scr_stats", "sim_result", "scr_cfg", "live_cfg", "back_cfg",
-              "_rt_quote_cache", "_app_data_cache"):
+    # 只清「结果/策略参数」缓存；_app_data_cache 的各 key 已按市场或代码隔离
+    # （finance_news_v1_{market} / daily_{ts_code}_{days} / index_daily_{secid}_{days}），
+    # 不清空可让切回已访问市场瞬时完成，避免重复抓 Google News 与日线导致约 10 秒卡顿。
+    for k in ("scr_results", "scr_stats", "sim_result", "scr_cfg", "live_cfg", "back_cfg"):
         st.session_state.pop(k, None)
 
 
@@ -5420,26 +5422,26 @@ def _fetch_finance_news_uncached(limit: int = 10, market: str = "A股") -> List[
 
     queries = FINANCE_NEWS_QUERIES_BY_MARKET.get(market, FINANCE_NEWS_QUERIES_BY_MARKET["A股"])
     buckets: Dict[str, List[Dict]] = {}
-    seen = set()
-    for topic, q, hl, gl, ceid, _quota in queries:
-        time.sleep(0.4)  # 主题间轻微节流，降低 Google News 限流概率
+
+    def _fetch_one_topic(item):
+        topic, q, hl, gl, ceid, _quota = item
         url = ("https://news.google.com/rss/search?q="
                + urllib.parse.quote(q) + f"&hl={hl}&gl={gl}&ceid={ceid}")
         bucket = []
         root = None
-        # Google News 偶发返回限流页（"Sorry..."），重试两次并稍作间隔
-        for attempt in range(3):
+        # Google News 偶发返回限流页（"Sorry..."），最多重试一次；并发抓取显著缩短切市场耗时
+        for attempt in range(2):
             try:
-                resp = requests.get(url, timeout=12, headers={"User-Agent": "Mozilla/5.0"})
+                resp = requests.get(url, timeout=6, headers={"User-Agent": "Mozilla/5.0"})
                 if resp.status_code == 200 and resp.content.lstrip().startswith(b"<?xml"):
                     root = ET.fromstring(resp.content)
                     break
             except Exception as e:
                 print(f"抓取财经新闻失败 [{topic}] 第{attempt+1}次: {e}")
-            time.sleep(0.8 * (attempt + 1))
+            if attempt == 0:
+                time.sleep(0.3)
         if root is None:
-            buckets[topic] = bucket
-            continue
+            return topic, bucket
         try:
             for item in root.findall(".//item"):
                 raw_title = (item.findtext("title") or "").strip()
@@ -5455,10 +5457,6 @@ def _fetch_finance_news_uncached(limit: int = 10, market: str = "A股") -> List[
                     title = title[:-(len(source) + 3)].strip()
                 if any(kw in title for kw in _FINANCE_NEWS_EXCLUDE):
                     continue
-                key = title.lower()
-                if key in seen:
-                    continue
-                seen.add(key)
                 try:
                     dt = parsedate_to_datetime(pub)
                     ts = dt.timestamp()
@@ -5472,25 +5470,37 @@ def _fetch_finance_news_uncached(limit: int = 10, market: str = "A股") -> List[
         except Exception as e:
             print(f"抓取财经新闻失败 [{topic}]: {e}")
         bucket.sort(key=lambda x: x["ts"], reverse=True)
-        buckets[topic] = bucket
+        return topic, bucket
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(6, len(queries))) as pool:
+        for topic, bucket in pool.map(_fetch_one_topic, queries):
+            buckets[topic] = bucket
 
     # 按主题配额取，保证 TOP10 覆盖美联储/加息、关税/贸易战、美国政策、中国宏观
     picked = []
     used = set()
+    seen_titles = set()
+
+    def _add(n):
+        tkey = (n.get("title") or "").lower()
+        if n["link"] in used or tkey in seen_titles:
+            return
+        picked.append(n)
+        used.add(n["link"])
+        seen_titles.add(tkey)
+
     for topic, _q, _hl, _gl, _ceid, quota in queries:
         for n in buckets.get(topic, [])[:quota]:
-            if n["link"] not in used:
-                picked.append(n)
-                used.add(n["link"])
+            _add(n)
     # 不足 limit 时从剩余按时间补齐
     if len(picked) < limit:
-        rest = [n for b in buckets.values() for n in b if n["link"] not in used]
+        rest = [n for b in buckets.values() for n in b]
         rest.sort(key=lambda x: x["ts"], reverse=True)
         for n in rest:
             if len(picked) >= limit:
                 break
-            picked.append(n)
-            used.add(n["link"])
+            _add(n)
     picked.sort(key=lambda x: x["ts"], reverse=True)
     return picked[:limit]
 
@@ -5539,7 +5549,7 @@ def _translate_news_titles(news: List[Dict]) -> List[Dict]:
             data=payload,
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
         )
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with urllib.request.urlopen(req, timeout=6) as resp:
             j = json.load(resp)
         text = (j.get("choices") or [{}])[0].get("message", {}).get("content", "")
         mapped = {}
@@ -6262,12 +6272,20 @@ def run_simulator(screen_kwargs, sim_kwargs):
     )
 
 
-def _sim_params_defaults(user_id):
-    """读取用户已保存的实时模拟盘参数；旧版账户参数自动补齐新版短线规则预设"""
+def _sim_uid(user_id, market="A股"):
+    """模拟账户按市场隔离：A股沿用原 user_id（兼容历史账户），港美股加市场后缀实现独立子账户。
+    无需新增表字段；ECS 按 params.market 分市场扫描，现金/持仓/成交/净值完全隔离。
+    """
+    uid = str(user_id)
+    return uid if market == "A股" else f"{uid}::{market}"
+
+
+def _sim_params_defaults(user_id, market="A股"):
+    """读取用户已保存的指定市场实时模拟盘参数；旧版账户参数自动补齐新版短线规则预设"""
     if not user_id:
         return {}
     try:
-        rows = _sim_sb_get(f"sim_accounts?user_id=eq.{encode_supabase_eq(str(user_id))}&select=start_cash,params")
+        rows = _sim_sb_get(f"sim_accounts?user_id=eq.{encode_supabase_eq(_sim_uid(user_id, market))}&select=start_cash,params")
         if rows:
             p = dict(rows[0].get("params") or {})
             p["start_cash"] = rows[0].get("start_cash", 50000)
@@ -6311,20 +6329,21 @@ def _sim_sb_upsert(table, data, on_conflict):
 
 
 def _sim_save_account(user_id, start_cash, params, enabled):
+    market = str((params or {}).get("market", "A股"))
     return _sim_sb_upsert("sim_accounts", {
-        "user_id": str(user_id), "start_cash": float(start_cash),
+        "user_id": _sim_uid(user_id, market), "start_cash": float(start_cash),
         "enabled": bool(enabled), "params": params,
         "updated_at": datetime.now().isoformat(),
     }, "user_id")
 
 
-def _sim_reset_account(user_id, start_cash):
-    uid = encode_supabase_eq(str(user_id))
+def _sim_reset_account(user_id, start_cash, market="A股"):
+    uid = encode_supabase_eq(_sim_uid(user_id, market))
     for tbl in ("sim_positions", "sim_trades", "sim_equity"):
         supabase_request("DELETE", f"{tbl}?user_id=eq.{uid}", use_secret=True)
     _sim_sb_upsert("sim_accounts", {
-        "user_id": str(user_id), "start_cash": float(start_cash),
-        "cash": float(start_cash), "enabled": False, "params": {},
+        "user_id": _sim_uid(user_id, market), "start_cash": float(start_cash),
+        "cash": float(start_cash), "enabled": False, "params": {"market": market},
         "last_scan_at": None, "updated_at": datetime.now().isoformat(),
     }, "user_id")
 
@@ -6350,15 +6369,17 @@ def render_live_sim():
         return
 
     user_id = st.session_state.user_id
-    uid = encode_supabase_eq(str(user_id))
+    sim_uid = _sim_uid(user_id, mk)
+    uid = encode_supabase_eq(sim_uid)
     accounts = _sim_sb_get(f"sim_accounts?user_id=eq.{uid}&select=*")
     acc = accounts[0] if accounts else {}
-    saved = _sim_params_defaults(user_id) or acc.get("params") or {}
+    has_account = bool(accounts)
+    saved = _sim_params_defaults(user_id, mk) or acc.get("params") or {}
     if saved.get("market") != mk:
         saved = market_strategy_defaults(mk)
     defaults = {**saved, "start_cash": acc.get("start_cash", 50000)}
 
-    # 引擎在线状态
+    # 引擎在线状态（只看当前市场子账户）
     last_scan = acc.get("last_scan_at")
     online = False
     if last_scan:
@@ -6366,8 +6387,12 @@ def render_live_sim():
             online = (datetime.now() - datetime.fromisoformat(last_scan.replace("Z", "+00:00")).replace(tzinfo=None)).total_seconds() < 180
         except Exception:
             online = False
-    st.markdown("🟢 **ECS 引擎在线**（最近扫描：" + str(last_scan)[11:19] + "）" if online else
-                f"🟡 **引擎待机 / 非交易时段**（{mk}交易时段 {prof['trade_hours']} 自动扫描）")
+    if online:
+        st.markdown("🟢 **ECS 引擎在线**（最近扫描：" + str(last_scan)[11:19] + "）")
+    elif has_account:
+        st.markdown(f"🟡 **引擎待机 / 非交易时段**（{mk}交易时段 {prof['trade_hours']} 自动扫描）")
+    else:
+        st.markdown(f"⚪ **{mk} 独立模拟账户尚未开通**（与 A股账户资金、持仓与净值完全隔离）")
 
     cfg = render_strategy_settings("live", defaults, screen_expanded=False, rules_expanded=True, risk_expanded=True)
     render_short_term_rules_panel(rules=cfg, market=mk)
@@ -6420,7 +6445,7 @@ def render_live_sim():
             st.rerun()
     with c4:
         if guard_button("♻️ 重置为起始资金", key="live_sim_reset", use_container_width=True):
-            _sim_reset_account(user_id, cfg["start_cash"])
+            _sim_reset_account(user_id, cfg["start_cash"], mk)
             st.success("✅ 已清空持仓/成交/净值，账户重置")
             st.rerun()
 
@@ -6433,30 +6458,36 @@ def render_live_sim():
     trades = [x for x in all_trades if mp.market_of_code(x.get("ts_code", "")) == mk]
     cur = prof["currency"]
 
-    cash = float(acc.get("cash", cfg["start_cash"]))
-    start_cash = float(acc.get("start_cash", cfg["start_cash"]))
-    pos_value = sum(float(x.get("buy_price", 0)) * int(x.get("shares", 0)) for x in positions)
-    total = cash + pos_value
-    closed = [x for x in trades if x.get("sell_date")]
-    wins = [x for x in closed if float(x.get("pnl", 0)) > 0]
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("可用现金", f"{cur}{cash:,.2f}")
-    m2.metric("账户总资产", f"{cur}{total:,.2f}")
-    m3.metric("累计收益率", f"{(total / start_cash - 1) * 100:+.2f}%", delta_color="inverse")
-    m4.metric("当前持仓", f"{len(positions)} 只")
-    m5.metric("已平仓胜率", f"{(len(wins) / len(closed) * 100) if closed else 0:.1f}%", f"{len(wins)}/{len(closed)} 笔")
-    st.caption(f"注：当前显示 **{mk}** 持仓与成交（共 {len(trades)} 条：买入 {len(trades)-len(closed)} / 已平仓 {len(closed)}）；现金与净值为账户总账（按 {cur} 展示），持仓市值按买入价估算。")
+    if has_account:
+        cash = float(acc.get("cash", cfg["start_cash"]))
+        start_cash = float(acc.get("start_cash", cfg["start_cash"]))
+        pos_value = sum(float(x.get("buy_price", 0)) * int(x.get("shares", 0)) for x in positions)
+        total = cash + pos_value
+        closed = [x for x in trades if x.get("sell_date")]
+        wins = [x for x in closed if float(x.get("pnl", 0)) > 0]
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("可用现金", f"{cur}{cash:,.2f}")
+        m2.metric("账户总资产", f"{cur}{total:,.2f}")
+        m3.metric("累计收益率", f"{(total / start_cash - 1) * 100:+.2f}%", delta_color="inverse")
+        m4.metric("当前持仓", f"{len(positions)} 只")
+        m5.metric("已平仓胜率", f"{(len(wins) / len(closed) * 100) if closed else 0:.1f}%", f"{len(wins)}/{len(closed)} 笔")
+        st.caption(f"注：以上仅统计 **{mk} 独立模拟账户**（共 {len(trades)} 条成交：买入 {len(trades)-len(closed)} / 已平仓 {len(closed)}）；"
+                   "现金、持仓与净值与其他市场完全隔离，持仓市值按买入价估算。")
 
-    if equity:
-        df_eq = pd.DataFrame(equity)
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(
-            x=df_eq["trade_date"], y=df_eq["equity"], mode="lines", name="总资产",
-            fill="tozeroy", fillcolor="rgba(255,75,75,0.10)", line=dict(color="#ff4b4b", width=2),
-        ))
-        fig.update_layout(title="实时模拟盘净值曲线（账户总账）", height=300, margin=dict(l=20, r=20, t=45, b=20),
-                          xaxis_title="交易日", yaxis_title=f"资产（{prof['money_unit']}）")
-        st.plotly_chart(fig, use_container_width=True)
+        if equity:
+            df_eq = pd.DataFrame(equity)
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(
+                x=df_eq["trade_date"], y=df_eq["equity"], mode="lines", name="总资产",
+                fill="tozeroy", fillcolor="rgba(255,75,75,0.10)", line=dict(color="#ff4b4b", width=2),
+            ))
+            fig.update_layout(title=f"实时模拟盘净值曲线（{mk} · {cur}）", height=300,
+                              margin=dict(l=20, r=20, t=45, b=20),
+                              xaxis_title="交易日", yaxis_title=f"资产（{prof['money_unit']}）")
+            st.plotly_chart(fig, use_container_width=True)
+    else:
+        st.info(f"🪙 **{mk} 尚未启用独立模拟盘**：上方参数已按 {mk} 规则就绪，点「▶️ 启动模拟盘」后将以 "
+                f"{cur}{cfg['start_cash']:,.2f} 独立起算，与 A股账户资金、持仓、净值完全隔离，不会显示 A股账户金额。")
 
     sub_pos, sub_log = st.tabs(["📌 当前持仓", "📋 自动成交记录"])
     with sub_pos:
