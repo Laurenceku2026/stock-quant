@@ -35,7 +35,7 @@ import json
 import time
 import hashlib
 import hmac
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Tuple, Optional
 from collections import Counter
 import plotly.express as px
@@ -2648,6 +2648,90 @@ def sign_in(email: str, password: str) -> tuple:
         return False, f"登录失败: {str(e)}", None, None, None, None
 
 
+def change_password(current_password: str, new_password: str) -> tuple:
+    """
+    已登录用户修改密码（Supabase Auth）
+    先校验旧密码，再调用 PUT /auth/v1/user；若开启 Secure password change 则自动携带 nonce
+    返回: (success, message)
+    """
+    token = st.session_state.get("access_token")
+    email = st.session_state.get("user_email")
+    if not token or not email or not st.session_state.get("authenticated"):
+        return False, "请先登录后再修改密码"
+    if not current_password:
+        return False, "请填写当前密码"
+    if len(new_password) < 6:
+        return False, "新密码长度至少 6 位"
+    if new_password == current_password:
+        return False, "新密码不能与当前密码相同"
+    headers = {
+        "apikey": SUPABASE_PUBLISHABLE_KEY,
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    try:
+        # 1) 校验旧密码（直接调 Auth token 接口，不写 last_sign_in_at，避免污染登录记录）
+        vr = requests.post(
+            f"{SUPABASE_URL}/auth/v1/token?grant_type=password",
+            headers={"apikey": SUPABASE_PUBLISHABLE_KEY, "Content-Type": "application/json"},
+            json={"email": email, "password": current_password},
+            timeout=20,
+        )
+        if vr.status_code != 200:
+            return False, "当前密码不正确"
+
+        # 2) 更新密码（兼容 Supabase 的 Secure password change nonce 要求）
+        url = f"{SUPABASE_URL}/auth/v1/user"
+        gr = requests.get(url, headers=headers, timeout=20)
+        nonce = None
+        if gr.status_code == 200:
+            try:
+                nonce = (gr.json() or {}).get("nonce")
+            except Exception:
+                nonce = None
+        body = {"password": new_password}
+        if nonce:
+            body["nonce"] = nonce
+        resp = requests.put(url, headers=headers, json=body, timeout=20)
+        if resp.status_code in (200, 204):
+            return True, "密码修改成功，下次登录请使用新密码"
+        try:
+            err = resp.json()
+            msg = err.get("msg") or err.get("error_description") or err.get("message") or str(err)
+        except Exception:
+            msg = resp.text[:200]
+        return False, f"修改密码失败: {msg}"
+    except Exception as e:
+        return False, f"修改密码失败: {str(e)}"
+
+
+def request_password_reset(email: str) -> tuple:
+    """
+    忘记密码：通过 Supabase Auth 发送密码重置邮件
+    返回: (success, message)
+    """
+    email = str(email or "").strip()
+    if not email or "@" not in email:
+        return False, "请输入有效的注册邮箱"
+    try:
+        resp = requests.post(
+            f"{SUPABASE_URL}/auth/v1/recover",
+            headers={"apikey": SUPABASE_PUBLISHABLE_KEY, "Content-Type": "application/json"},
+            json={"email": email},
+            timeout=20,
+        )
+        if resp.status_code in (200, 204):
+            return True, "重置密码邮件已发送，请查收邮箱（含垃圾邮件）并按邮件链接设置新密码"
+        try:
+            err = resp.json()
+            msg = err.get("msg") or err.get("error_description") or err.get("message") or str(err)
+        except Exception:
+            msg = resp.text[:200]
+        return False, f"发送失败: {msg}"
+    except Exception as e:
+        return False, f"发送失败: {str(e)}"
+
+
 def sign_out():
     """退出登录（普通用户）"""
     st.session_state.authenticated = False
@@ -3385,12 +3469,54 @@ def _apply_sign_in(user_id, user_email, access_token, refresh_token, action_hint
     st.rerun()
 
 
+@st.dialog("🔑 修改密码")
+def _open_change_password_dialog():
+    """已登录用户自助修改密码"""
+    st.caption(f"当前账号：{st.session_state.get('user_email', '')}")
+    with st.form("change_password_form", border=False):
+        cur = st.text_input("当前密码", type="password", key="chg_pwd_cur")
+        new = st.text_input("新密码（至少 6 位）", type="password", key="chg_pwd_new")
+        confirm = st.text_input("确认新密码", type="password", key="chg_pwd_confirm")
+        submitted = st.form_submit_button("确认修改", type="primary", use_container_width=True)
+        if submitted:
+            if not cur or not new:
+                st.warning("请填写当前密码与新密码")
+            elif new != confirm:
+                st.warning("两次输入的新密码不一致")
+            elif len(new) < 6:
+                st.warning("新密码长度至少 6 位")
+            else:
+                with st.spinner("正在修改密码..."):
+                    ok, msg = change_password(cur, new)
+                if ok:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+
+
+@st.dialog("🔑 忘记密码")
+def _open_forgot_password_dialog():
+    """未登录用户通过邮箱接收重置密码链接"""
+    st.caption("输入注册邮箱，系统会发送一封重置密码邮件；按邮件内链接设置新密码后即可登录。")
+    with st.form("forgot_password_form", border=False):
+        email = st.text_input("注册邮箱", key="forgot_pwd_email")
+        submitted = st.form_submit_button("发送重置邮件", type="primary", use_container_width=True)
+        if submitted:
+            with st.spinner("正在发送..."):
+                ok, msg = request_password_reset(email)
+            if ok:
+                st.success(msg)
+            else:
+                st.error(msg)
+    st.caption(f"若邮件未收到（含垃圾邮件），请联系管理员：{ADMIN_EMAIL}")
+
+
 @st.dialog("🔐 登录 / 注册")
 def _open_login_dialog(action_hint: str = ""):
     """游客点击需登录的操作时弹出的登录窗口（复用 sign_in / sign_up）"""
     if action_hint:
         st.caption(f"登录后即可使用「{action_hint}」功能，您的个人配置将自动同步。")
-    tab_login, tab_reg = st.tabs([t()["login_btn"], t()["register"]])
+    tab_login, tab_reg, tab_forgot = st.tabs([t()["login_btn"], t()["register"], "忘记密码"])
     with tab_login:
         with st.form("dlg_login_form", border=False):
             email = st.text_input(t()["email"], key="dlg_login_email")
@@ -3426,6 +3552,19 @@ def _open_login_dialog(action_hint: str = ""):
                             st.success(msg + "，请切换到「登录」标签登录")
                         else:
                             st.error(msg)
+    with tab_forgot:
+        st.caption("输入注册邮箱，系统会发送重置密码邮件；按邮件内链接设置新密码。")
+        with st.form("dlg_forgot_form", border=False):
+            email = st.text_input(t()["email"], key="dlg_forgot_email")
+            submitted = st.form_submit_button("发送重置邮件", type="primary", use_container_width=True)
+            if submitted:
+                with st.spinner("正在发送..."):
+                    ok, msg = request_password_reset(email)
+                if ok:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+        st.caption(f"若邮件未收到（含垃圾邮件），请联系管理员：{ADMIN_EMAIL}")
 
 
 def guard_button(label, *args, **kwargs):
@@ -3487,7 +3626,7 @@ def render_login_form():
                 st.rerun()
         with col2:
             if st.button("忘记密码？", use_container_width=True):
-                st.info(f"请联系管理员重置密码：{ADMIN_EMAIL}")
+                _open_forgot_password_dialog()
 
 
 def render_register_form():
@@ -8917,6 +9056,20 @@ def get_all_users() -> list:
         return []
 
 
+def _fmt_auth_time(v) -> str:
+    """把 Supabase Auth 的 UTC ISO 时间转为北京时间「日期+时间」；无时区信息则直接格式化"""
+    s = str(v or "").strip()
+    if not s:
+        return "-"
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return s[:19]
+
+
 def get_user_auth_details(user_id: str) -> Dict:
     """获取用户的认证详细信息"""
     try:
@@ -9074,7 +9227,7 @@ def render_admin_panel():
             "free_trials_remaining": user.get("free_trials_remaining", FREE_TRIAL_LIMIT),
             "subscription_expires_at": user.get("subscription_expires_at", "")[:10] if user.get("subscription_expires_at") else "-",
             "created_at": auth_details.get("created_at", "")[:10] if auth_details.get("created_at") else "-",
-            "last_sign_in_at": auth_details.get("last_sign_in_at", "")[:10] if auth_details.get("last_sign_in_at") else "-",
+            "last_sign_in_at": _fmt_auth_time(auth_details.get("last_sign_in_at")),
             "email_confirmed": "✅" if auth_details.get("email_confirmed_at") else "❌",
             "recommended_count": stock_summary["recommended_count"],
             "backtest_count": stock_summary["backtest_count"],
@@ -9382,6 +9535,8 @@ def render_sidebar():
                 if st.button("💎 " + t()["upgrade"], key="sidebar_upgrade", use_container_width=True):
                     st.session_state.show_paywall = True
                     st.rerun()
+            if st.button("🔑 修改密码", key="sidebar_change_pwd", use_container_width=True):
+                _open_change_password_dialog()
         elif not st.session_state.get("admin_mode"):
             st.markdown('<div class="sidebar-user-info"><strong>👤 访客模式</strong><br>免登录浏览公开数据</div>', unsafe_allow_html=True)
             if st.button("🔐 登录 / 注册", key="sidebar_guest_login", use_container_width=True):
