@@ -667,6 +667,34 @@ def clear_app_data_cache():
     st.session_state["_app_data_cache"] = {}
 
 
+def _supports_lazy_tabs() -> bool:
+    """新版 Streamlit 支持 st.tabs(on_change=...) 与 .open，可只渲染当前选中的 Tab"""
+    try:
+        import inspect
+        return "on_change" in inspect.signature(st.tabs).parameters
+    except Exception:
+        return False
+
+
+def _supports_lazy_expander() -> bool:
+    """新版 Streamlit 支持 st.expander(on_change=...) 与 .open，可只渲染展开的面板"""
+    try:
+        import inspect
+        return "on_change" in inspect.signature(st.expander).parameters
+    except Exception:
+        return False
+
+
+def _lazy_expander(label, expanded=False, key=None):
+    """支持惰性展开；旧版 Streamlit 自动降级（open=None 时按原逻辑渲染）"""
+    if _supports_lazy_expander():
+        try:
+            return st.expander(label, expanded=expanded, key=key, on_change="rerun")
+        except Exception:
+            pass
+    return st.expander(label, expanded=expanded)
+
+
 # ==================== Tushare 初始化 ====================
 class TushareHttpClient:
     """
@@ -680,7 +708,7 @@ class TushareHttpClient:
     def __init__(self, token: str):
         self.token = token
 
-    def _call(self, api_name: str, kwargs: dict) -> pd.DataFrame:
+    def _call(self, api_name: str, kwargs: dict, timeout=None) -> pd.DataFrame:
         params = dict(kwargs or {})
         fields = params.pop("fields", "")
         payload = {
@@ -690,7 +718,7 @@ class TushareHttpClient:
             "fields": fields,
         }
         try:
-            resp = requests.post(self.API_URL, json=payload, timeout=30)
+            resp = requests.post(self.API_URL, json=payload, timeout=timeout or (5, 20))
             data = resp.json()
             if data.get("code") != 0:
                 return pd.DataFrame()
@@ -728,7 +756,11 @@ def _init_tushare_cached(token):
     # 导致 TUSHARE_AVAILABLE 一直为 False，而 REST API 本身稳定可用。
     try:
         client = TushareHttpClient(token)
-        probe = client.daily(ts_code="600519.SH", fields="ts_code,trade_date,close")
+        # 启动探测加短超时，避免 Tushare 偶发慢响应把首页拖到 30 秒以上
+        probe = client._call(
+            "daily", {"ts_code": "600519.SH", "fields": "ts_code,trade_date,close"},
+            timeout=(3, 8),
+        )
         if probe is not None and not probe.empty:
             print("✅ Tushare HTTP 直连初始化成功")
             return client, True
@@ -822,7 +854,7 @@ def load_stock_name_cache() -> Dict[str, str]:
             "Content-Type": "application/json"
         }
         url = f"{SUPABASE_URL}/rest/v1/stock_basic_cache"
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=(3, 8))
         
         if response.status_code == 200 and response.json():
             data = response.json()
@@ -870,7 +902,7 @@ def get_stock_name_from_tushare(ts_code: str) -> str:
             "Content-Type": "application/json"
         }
         url = f"{SUPABASE_URL}/rest/v1/stock_basic_cache?ts_code=eq.{ts_code}&select=name"
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=(3, 8))
         
         if response.status_code == 200 and response.json():
             name = response.json()[0]['name']
@@ -1028,7 +1060,7 @@ def load_sector_cache() -> List[Dict]:
             "Content-Type": "application/json"
         }
         url = f"{SUPABASE_URL}/rest/v1/sector_cache"
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=(3, 8))
         
         if response.status_code == 200 and response.json():
             return response.json()
@@ -5842,14 +5874,14 @@ def _fetch_finance_news_uncached(limit: int = 10, market: str = "A股") -> List[
         # Google News 偶发返回限流页（"Sorry..."），最多重试一次；并发抓取显著缩短切市场耗时
         for attempt in range(2):
             try:
-                resp = requests.get(url, timeout=6, headers={"User-Agent": "Mozilla/5.0"})
+                resp = requests.get(url, timeout=(3, 4), headers={"User-Agent": "Mozilla/5.0"})
                 if resp.status_code == 200 and resp.content.lstrip().startswith(b"<?xml"):
                     root = ET.fromstring(resp.content)
                     break
             except Exception as e:
                 print(f"抓取财经新闻失败 [{topic}] 第{attempt+1}次: {e}")
             if attempt == 0:
-                time.sleep(0.3)
+                time.sleep(0.2)
         if root is None:
             return topic, bucket
         try:
@@ -5922,13 +5954,52 @@ def _is_english_title(title: str) -> bool:
     return len(_re.findall(r"[A-Za-z]", s)) >= 8 and len(_re.findall(r"[\u4e00-\u9fff]", s)) < 3
 
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def _deepseek_translate_titles_batch(lines: str):
+    """批量英译中并按批次进程级缓存，避免每个新访客重复等待 DeepSeek 拖慢首页"""
+    if not DEEPSEEK_API_KEY or not lines:
+        return {}
+    import json as _json, re as _re, urllib.request
+    count = len(lines.splitlines())
+    prompt = (
+        "你是财经新闻编译。把下列英文财经标题逐条译成简体中文，保留公司名、指数、数字与代码原意，"
+        "不增改事实，不写解释。严格按「序号. 译文」每行一条输出，共 "
+        f"{count} 条：\n{lines}"
+    )
+    try:
+        payload = _json.dumps({
+            "model": DEEPSEEK_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1, "max_tokens": 1200,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            DEEPSEEK_BASE_URL.rstrip("/") + "/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            j = _json.load(resp)
+        text = (j.get("choices") or [{}])[0].get("message", {}).get("content", "")
+        mapped = {}
+        for line in str(text).splitlines():
+            m = _re.match(r"^\s*(\d+)\s*[.、)]\s*(.+)$", line)
+            if m:
+                k = int(m.group(1)) - 1
+                if 0 <= k < count:
+                    mapped[k] = m.group(2).strip()
+        return mapped
+    except Exception as e:
+        print(f"[news] 英文标题中文翻译跳过（降级英文原题）: {str(e)[:100]}")
+        return {}
+
+
 def _translate_news_titles(news: List[Dict]) -> List[Dict]:
     """英文标题用 DeepSeek 译成简体中文，保留英文原题（中英文对照）。
     无 Key / 超时 / 失败时静默降级为英文原题，绝不伪造译文。
     """
     if not DEEPSEEK_API_KEY or not news:
         return news
-    import hashlib, json, re as _re, urllib.request
+    import hashlib
     cache = st.session_state.setdefault("_news_title_trans", {})
     todo = []
     for i, n in enumerate(news):
@@ -5943,39 +6014,12 @@ def _translate_news_titles(news: List[Dict]) -> List[Dict]:
     if not todo:
         return news
     lines = "\n".join(f"{idx + 1}. {title}" for idx, (_i, _k, title) in enumerate(todo))
-    prompt = (
-        "你是财经新闻编译。把下列英文财经标题逐条译成简体中文，保留公司名、指数、数字与代码原意，"
-        "不增改事实，不写解释。严格按「序号. 译文」每行一条输出，共 "
-        f"{len(todo)} 条：\n{lines}"
-    )
-    try:
-        payload = json.dumps({
-            "model": DEEPSEEK_MODEL,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.1, "max_tokens": 1200,
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            DEEPSEEK_BASE_URL.rstrip("/") + "/chat/completions",
-            data=payload,
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
-        )
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            j = json.load(resp)
-        text = (j.get("choices") or [{}])[0].get("message", {}).get("content", "")
-        mapped = {}
-        for line in str(text).splitlines():
-            m = _re.match(r"^\s*(\d+)\s*[.、)]\s*(.+)$", line)
-            if m:
-                k = int(m.group(1)) - 1
-                if 0 <= k < len(todo):
-                    mapped[k] = m.group(2).strip()
-        for k, (i, key, _title) in enumerate(todo):
-            zh = mapped.get(k, "")
-            if zh and not _is_english_title(zh):
-                cache[key] = zh
-                news[i]["title_zh"] = zh
-    except Exception as e:
-        print(f"[news] 英文标题中文翻译跳过（降级英文原题）: {str(e)[:100]}")
+    mapped = _deepseek_translate_titles_batch(lines) or {}
+    for k, (i, key, _title) in enumerate(todo):
+        zh = mapped.get(k, "")
+        if zh and not _is_english_title(zh):
+            cache[key] = zh
+            news[i]["title_zh"] = zh
     return news
 
 
@@ -7764,7 +7808,14 @@ def render_market_brief():
     if market != "A股":
         st.caption(f"📚 {market}盘后复盘请使用上方主线四层共振与富途 {market}实时热点；Tushare 真热点/我的板块为 A 股专属口径，已自动隐藏。")
         return
-    with st.expander("📚 日线热度与自选板块（真热点多周期 / 单日TOP10 / 我的板块 / 龙头股关注 · 盘后辅助）", expanded=False):
+    # 折叠时跳过整个盘后复盘区（真热点/热度榜需多次调用 Tushare），避免拖慢首页加载
+    _dr_exp = _lazy_expander(
+        "📚 日线热度与自选板块（真热点多周期 / 单日TOP10 / 我的板块 / 龙头股关注 · 盘后辅助）",
+        expanded=False, key="daily_review_exp",
+    )
+    if getattr(_dr_exp, "open", None) is False:
+        return
+    with _dr_exp:
         with st.container():
             # 三个Tab：真热点(多周期共振) / 单日热度榜 / 我的热点板块
             tab_true, tab_hot, tab_my = st.tabs(["🔥 真热点(多周期)", "📊 单日热度TOP10", "⭐ 我的热点板块"])
@@ -9890,27 +9941,29 @@ def render_sidebar():
         render_wechat_push_settings()
         st.markdown("---")
 
-        # 7) 连接状态（默认折起，紧邻联系我们上方）
-        with st.expander("🔌 连接状态", expanded=False):
-            st.caption("（探测真实接口，非仅看SDK）")
-            try:
-                _ds = probe_data_status()
-            except Exception:
-                _ds = {"tushare": TUSHARE_AVAILABLE, "realtime": False, "gm": GM_AVAILABLE}
+        # 7) 连接状态（默认折起，紧邻联系我们上方；折叠时不探测接口）
+        _conn_exp = _lazy_expander("🔌 连接状态", expanded=False, key="conn_status_exp")
+        if getattr(_conn_exp, "open", None) is not False:
+            with _conn_exp:
+                st.caption("（探测真实接口，非仅看SDK）")
+                try:
+                    _ds = probe_data_status()
+                except Exception:
+                    _ds = {"tushare": TUSHARE_AVAILABLE, "realtime": False, "gm": GM_AVAILABLE}
 
-            st.markdown("🟢 A股日线正常" if _ds["tushare"] else "🔴 A股日线不可用")
-            st.markdown("🟢 实时行情" if _ds["realtime"] else "🟡 实时行情不可用(用日线)")
-            st.markdown("🟢 掘金已连接" if _ds["gm"] else "🟡 掘金未连接(仅影响一键下单)")
-            try:
-                _hk_q = mdata.em_quote_one("00700.HK")
-                _us_q = mdata.em_quote_one("AAPL.US")
-                st.markdown("🟢 港美股行情正常" if (_hk_q.get("close") and _us_q.get("close")) else "🟡 港美股行情暂不可用")
-            except Exception:
-                st.markdown("🟡 港美股行情暂不可用")
-            if not _ds["tushare"] and not TUSHARE_TOKEN:
-                st.caption("⚠️ 云端未配置 TUSHARE_TOKEN，请在 Streamlit Secrets 添加（不影响港美股行情）")
-            elif not _ds["tushare"]:
-                st.caption("⚠️ Token 已配置但接口取数失败，检查积分/网络")
+                st.markdown("🟢 A股日线正常" if _ds["tushare"] else "🔴 A股日线不可用")
+                st.markdown("🟢 实时行情" if _ds["realtime"] else "🟡 实时行情不可用(用日线)")
+                st.markdown("🟢 掘金已连接" if _ds["gm"] else "🟡 掘金未连接(仅影响一键下单)")
+                try:
+                    _hk_q = mdata.em_quote_one("00700.HK")
+                    _us_q = mdata.em_quote_one("AAPL.US")
+                    st.markdown("🟢 港美股行情正常" if (_hk_q.get("close") and _us_q.get("close")) else "🟡 港美股行情暂不可用")
+                except Exception:
+                    st.markdown("🟡 港美股行情暂不可用")
+                if not _ds["tushare"] and not TUSHARE_TOKEN:
+                    st.caption("⚠️ 云端未配置 TUSHARE_TOKEN，请在 Streamlit Secrets 添加（不影响港美股行情）")
+                elif not _ds["tushare"]:
+                    st.caption("⚠️ Token 已配置但接口取数失败，检查积分/网络")
         st.markdown("---")
 
         # 8) 联系我们（默认展开，可折起）
@@ -10022,7 +10075,8 @@ def render_main_app():
     )
 
     # 主页面 8 个独立平铺 Tab（「📈 历史回溯模拟」与「💼 实时模拟盘」同级；旧「🧪 回测功能」已下线）
-    tab_news, tab_brief, tab_pool, tab_screener, tab_analysis, tab_signals, tab_hist, tab_sim = st.tabs([
+    # 新版 Streamlit 开启惰性 Tab：仅执行当前选中的 Tab，避免进入首页时把 8 个模块的网络请求全部跑一遍
+    tab_labels = [
         "📰 十大重点财经新闻",
         "📊 市场简报",
         "⭐ 推荐股票池",
@@ -10031,31 +10085,28 @@ def render_main_app():
         "⚡ 实操信号",
         "📈 历史回溯模拟",
         "💼 实时模拟盘",
-    ])
-
-    with tab_news:
-        render_finance_news()
-
-    with tab_brief:
-        render_market_brief()
-
-    with tab_pool:
-        render_recommended_pool()
-
-    with tab_screener:
-        render_user_screener()
-
-    with tab_analysis:
-        render_stock_analysis()
-
-    with tab_signals:
-        render_live_signals()
-
-    with tab_hist:
-        render_backtest_sim()
-
-    with tab_sim:
-        render_simulator()
+    ]
+    tab_renderers = [
+        render_finance_news,
+        render_market_brief,
+        render_recommended_pool,
+        render_user_screener,
+        render_stock_analysis,
+        render_live_signals,
+        render_backtest_sim,
+        render_simulator,
+    ]
+    lazy_tabs = _supports_lazy_tabs()
+    try:
+        tabs = st.tabs(tab_labels, on_change="rerun", key="main_tabs") if lazy_tabs else st.tabs(tab_labels)
+    except Exception:
+        lazy_tabs = False
+        tabs = st.tabs(tab_labels)
+    for _tab, _render in zip(tabs, tab_renderers):
+        if lazy_tabs and getattr(_tab, "open", None) is False:
+            continue
+        with _tab:
+            _render()
 
     st.caption("⚠️ 本系统仅供学术研究和娱乐参考。股市有风险，投资需谨慎。所有AI建议不构成投资建议。")
 
@@ -10091,6 +10142,8 @@ def main():
             st.session_state.stock_cache_loaded = True
     
     render_sidebar()
+    # 游客免登录直进主页面后，原登录页标题不再显示，这里补回主标题，避免顶部大块空白
+    st.markdown(f"<h1 style='text-align:center;margin:0.4rem 0 0.2rem;'>{t()['app_title']}</h1>", unsafe_allow_html=True)
     render_top_buttons()
     
     if st.session_state.get("show_admin_login", False):
