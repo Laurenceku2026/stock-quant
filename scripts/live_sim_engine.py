@@ -389,6 +389,8 @@ def refresh_futu_hot(daily, hist_compact, held_codes, now_ts, market="A股"):
     plates = fh.load_plate_list(CLIENT, _cache_path(f"futu_plates_{fmk}.json"), market=fmk)
     plate_targets = (daily.get("plate_targets") if market == "A股" else None) or \
                     fh.pick_plate_targets(plates, PLATE_TARGETS_BY_MARKET.get(market, 30))
+    # 严格按市场配额截断，避免三市场板块+个股合计超过富途 300 正股订阅额度
+    plate_targets = list(plate_targets[:PLATE_TARGETS_BY_MARKET.get(market, 30)])
     save_cache(f"futu_plate_targets_{fmk}.json", plate_targets)
     all_plates = _all_plate_targets()
 

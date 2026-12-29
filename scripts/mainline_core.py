@@ -543,8 +543,13 @@ def analyze_market(market, hot_sectors=None):
     hot_sectors 可传 ECS 富途按市场写入的实时热点板块快照
     """
     import market_data as md
+    # ECS 富途热点快照为 {"updated_at":..., "sectors":[...]} 字典，旧缓存可能为列表；统一normalized
+    if isinstance(hot_sectors, dict):
+        hot_sectors = hot_sectors.get("sectors") or hot_sectors.get("hot_sectors") or []
     norm_hot = []
     for s in (hot_sectors or []):
+        if not isinstance(s, dict):
+            continue
         norm_hot.append({
             "sector_name": s.get("sector_name") or s.get("name") or "",
             "kind": s.get("kind") or "板块",
