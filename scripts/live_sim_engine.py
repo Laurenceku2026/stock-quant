@@ -859,6 +859,11 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
             remain.append(pos)
             continue
         sell_px = raw_px * (1 - slippage)
+        # 报价异常熔断：卖出价偏离买入价超过 3 倍/低于 0.3 倍视为脏报价，不成交、不入账
+        if not (buy_price * 0.3 <= sell_px <= buy_price * 3.0):
+            events.append(f"⚠️ 跳过 {code} 异常报价 @{sell_px:.2f}（买入价 {buy_price:.2f}）")
+            remain.append(pos)
+            continue
         shares = int(pos["shares"])
         amount = sell_px * shares
         fee = _fee_sell(amount, p)
@@ -975,12 +980,24 @@ def scan_account_in_memory(acc, positions, daily, signals, quotes, today):
 
 
 def flush_batch(changes):
-    """批量提交所有用户变更：每轮固定 2~5 类 REST 请求，与用户数无关"""
-    sb_upsert("sim_accounts", changes["accounts"], "user_id")
-    sb_upsert("sim_equity", changes["equity"], "user_id,trade_date")
+    """批量提交所有用户变更：先删除已卖持仓并校验，再写成交/新持仓，最后才提交现金与净值。
+    防止「现金已入账、持仓删除失败」导致下一轮重复卖出同一持仓、资金凭空放大。
+    """
+    # 1) 先删已卖出持仓并校验删除条数；任何不完整都阻断现金入账
+    by_user = {}
+    for uid, code in changes["positions_delete"]:
+        by_user.setdefault(uid, []).append(code)
+    for uid, codes in by_user.items():
+        u = urllib.parse.quote(f'"{uid}"')
+        c = urllib.parse.quote(",".join(f'"{x}"' for x in codes))
+        deleted = sb_request("DELETE", f"sim_positions?user_id=eq.{u}&ts_code=in.({c})",
+                             prefer="return=representation")
+        if isinstance(deleted, list) and len(deleted) < len(set(codes)):
+            raise RuntimeError(f"持仓删除不完整 {str(uid)[:8]}: 预期 {len(set(codes))} 实际 {len(deleted)}，已阻断现金入账")
+
+    # 2) 买入成交记录与卖出回填
     if changes["trades"]:
         sb_insert("sim_trades", changes["trades"])
-    # 卖出回填买入成交行；旧持仓无对应买入行时补写一条 SELL 记录
     for u in (changes.get("trade_updates") or []):
         uid_q = urllib.parse.quote(f'"{u["user_id"]}"')
         code_q = urllib.parse.quote(f'"{u["ts_code"]}"')
@@ -1002,14 +1019,10 @@ def flush_batch(changes):
             log(f"⚠️ 成交记录回填失败: {str(e)[:120]}")
     if changes["positions_upsert"]:
         sb_upsert("sim_positions", changes["positions_upsert"], "user_id,ts_code")
-    # 按用户合并同用户的卖出代码，一次 DELETE 覆盖多只
-    by_user = {}
-    for uid, code in changes["positions_delete"]:
-        by_user.setdefault(uid, []).append(code)
-    for uid, codes in by_user.items():
-        u = urllib.parse.quote(f'"{uid}"')
-        c = urllib.parse.quote(",".join(f'"{x}"' for x in codes))
-        sb_request("DELETE", f"sim_positions?user_id=eq.{u}&ts_code=in.({c})")
+
+    # 3) 上述全部成功后，最后写现金与净值
+    sb_upsert("sim_accounts", changes["accounts"], "user_id")
+    sb_upsert("sim_equity", changes["equity"], "user_id,trade_date")
 
 
 def fetch_all_active_positions(user_ids):
@@ -1175,6 +1188,12 @@ def main():
                 p = acc.get("params") or {}
                 mk = str(p.get("market", "A股"))
                 if mk not in MARKETS or not is_trading_now(mk):
+                    continue
+                # 资金异常熔断：现金超过起始资金 5 倍视为账本异常，暂停自动交易等待人工核查
+                acc_cash = float(acc.get("cash") or acc.get("start_cash") or 50000)
+                acc_start = float(acc.get("start_cash") or 50000)
+                if acc_cash > acc_start * 5:
+                    log(f"⚠️ 用户 {str(acc['user_id'])[:8]} ({mk}) 现金异常 {acc_cash:.2f} > 起始 {acc_start:.2f}×5，暂停自动交易待核查")
                     continue
                 quotes_ts = quotes_by_market.get(mk) or {}
                 if not quotes_ts:
