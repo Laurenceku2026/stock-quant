@@ -6755,7 +6755,7 @@ def render_strategy_settings(prefix="cfg", defaults=None, *, screen_expanded=Fal
     prof = mp.get_profile(mk)
     d = market_strategy_defaults(mk)
     if not defaults:
-        # 用户选股 / 历史回溯：默认沿用本人已保存的策略方案（应用过优化参数则直接用优化方案）
+        # 用户选股 / 历史回溯：默认沿用本人已保存的策略方案；个人方案优先于自动预设
         _uid = st.session_state.get("user_id")
         _saved = _user_strategy_profile(_uid, mk) if _uid else {}
         if _saved:
@@ -6940,7 +6940,7 @@ def render_user_screener():
     """用户选股：与实时监控/历史回溯共用同一套可输入预设（按市场切换口径）"""
     mk = render_market_selector("screener", compact=True)
     prof = mp.get_profile(mk)
-    st.markdown(f"#### 🎯 用户选股（6条件自定义筛选 · {mk}）")
+    st.markdown(f"#### 🎯 用户选股 · {mk}")
     st.caption(f"当前 {mk} 口径：{prof['screener_desc']} ｜ 预设与「实时监控 / 历史回溯模拟」完全一致，均可自由输入")
 
     # 规则说明（默认折起）放在最上方，紧接着是可改的短线买卖规则参数；用户选股不涉及资金与交易成本
@@ -7238,29 +7238,7 @@ def _sim_params_defaults(user_id, market="A股"):
     return {}
 
 
-# ---- 策略方案：离线优化参数 → 用户本人一键应用 / 重置（按 user_id 隔离） ----
-
-OPTIMIZER_REPORT_PATH = _os.path.join(_SCRIPTS_DIR, "optimizer_report.json")  # A股（兼容旧路径）
-# 优化报告按市场分开存放：A股 / 港股 / 美股 各跑各的，互不套用
-OPTIMIZER_REPORT_PATHS = {
-    "A股": OPTIMIZER_REPORT_PATH,
-    "港股": _os.path.join(_SCRIPTS_DIR, "optimizer_report_hk.json"),
-    "美股": _os.path.join(_SCRIPTS_DIR, "optimizer_report_us.json"),
-}
-_OPTIMIZED_FIELDS = ("j_threshold", "sell_high_open_1_pct", "sell_high_open_2_pct",
-                     "breakout_pct", "max_3day_gain", "max_day_gain")
-
-
-def load_optimizer_report(market="A股"):
-    """读取指定市场的离线优化器报告；该市场未跑过/文件损坏返回 {}（不做跨市场兜底，避免把A股参数套到港美股）"""
-    path = OPTIMIZER_REPORT_PATHS.get(market) or OPTIMIZER_REPORT_PATH
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) and data.get("market", market) == market else {}
-    except Exception:
-        return {}
-
+# ---- 个人策略方案：按用户与市场隔离；默认跟随自动预设 ----
 
 def _profile_cache_key(user_id, market):
     return f"_strategy_profile::{user_id}::{market}"
@@ -7341,7 +7319,7 @@ def _render_auto_profile_bar(market):
     st.session_state[state_key] = preset_ver
 
     with st.container(border=True):
-        st.markdown(f"**🤖 自动策略预设 · {market}（按市场独立维护）**")
+        st.markdown(f"**🤖 自动策略预设 · {market}**")
         if source == "optimized":
             st.info(f"当前：**{market} 旧版个人优化参数**（{saved.get('_profile_applied_at') or '-'}），不随自动预设更新。"
                     f"如需跟随自动预设，请点击“重置为自动预设”。")
@@ -7394,137 +7372,8 @@ def _render_auto_profile_bar(market):
 
 
 def _render_profile_bar(market):
-    """旧版手动应用入口（已停用，保留函数避免历史引用报错）。"""
-    user_id = st.session_state.get("user_id")
-    report = load_optimizer_report(market)
-    opt = {k: v for k, v in (report.get("optimized_params") or {}).items() if k in _OPTIMIZED_FIELDS}
-    saved = _user_strategy_profile(user_id, market) if user_id else {}
-    is_opt = saved.get("_profile_source") == "optimized"
-    is_custom = saved.get("_profile_source") == "custom"
-    applied_at = str(saved.get("_profile_applied_at") or "")
-    accepted = str(report.get("recommendation") or "") == "apply"
-    preset = preset_store.load_current_preset(SUPABASE_URL, SUPABASE_SECRET_KEY) if market == "A股" else {}
-    preset_ver = str(preset.get("version") or "baseline-v1")
-    if market == "A股":
-        _prev_preset_ver = st.session_state.get("_active_preset_version")
-        if _prev_preset_ver and _prev_preset_ver != preset_ver:
-            # 已有会话在下一次交互时自动重建参数控件，个人 optimized/custom 方案仍从各自存档读取
-            st.session_state["_active_preset_version"] = preset_ver
-            _bump_cfg_version(market)
-            st.rerun()
-        else:
-            st.session_state["_active_preset_version"] = preset_ver
-
-    with st.container(border=True):
-        st.markdown(f"**🧪 策略方案 · {market}（按市场分开保存，个人独立，不影响其他用户）**")
-        base_desc = ("严格 6 条 AND + 解禁 30 天" if market == "A股" else "严格 6 条 AND + 港美股费率/无涨跌停口径")
-        if is_opt:
-            st.success(f"当前：**已应用 {market} 个人优化参数**（{applied_at}）")
-        elif is_custom:
-            st.info(f"当前：**{market} 个人自定义参数**（不随系统预设自动更新）")
-        else:
-            st.caption(f"当前：**{market} 系统预设 {preset_ver}** —— {base_desc}"
-                       f"（后台月度评估、季度达标升级；历史版本已保留）")
-        if market == "A股" and preset.get("history"):
-            with st.expander("🗂️ 系统预设版本记录", expanded=False):
-                _hist_rows = []
-                for _h in list(preset.get("history") or [])[-12:]:
-                    _opt = _h.get("params") or {}
-                    _hist_rows.append({
-                        "版本": _h.get("version", ""),
-                        "生成时间": str(_h.get("generated_at") or "")[:16].replace("T", " "),
-                        "上一版": _h.get("previous_version", ""),
-                        "J上限": _opt.get("j_threshold", ""),
-                        "高开卖①/②": f"{_opt.get('sell_high_open_1_pct', '')}/{_opt.get('sell_high_open_2_pct', '')}",
-                        "突破%": _opt.get("breakout_pct", ""),
-                        "3日/当日涨幅": f"{_opt.get('max_3day_gain', '')}/{_opt.get('max_day_gain', '')}",
-                        "变更原因": _h.get("change_reason", ""),
-                    })
-                st.dataframe(pd.DataFrame(_hist_rows), use_container_width=True, hide_index=True)
-
-        if not report or not opt:
-            _fn = _os.path.basename(OPTIMIZER_REPORT_PATHS.get(market, OPTIMIZER_REPORT_PATH))
-            st.caption(f"⚠️ 未读取到 {market} 的离线优化报告（{_fn}），暂只能使用系统预设；"
-                       f"可在命令行运行该市场的优化器后刷新。")
-
-        can_apply = bool(opt) and accepted
-        c1, c2, c3 = st.columns([1.15, 1.25, 3.6], vertical_alignment="center")
-        with c1:
-            apply_clicked = guard_button("✨ 应用优化参数" if (can_apply or not opt) else "✨ 应用优化参数（未通过验收）",
-                                         key=f"prof_apply_{market}",
-                                         disabled=not can_apply, use_container_width=True)
-        with c2:
-            reset_clicked = guard_button("↩️ 重置为系统预设", key=f"prof_reset_{market}",
-                                         disabled=not user_id, use_container_width=True)
-        with c3:
-            if opt:
-                diff = " · ".join(f"{lbl} {fmt.format(opt[k])}" for k, (lbl, fmt) in (
-                    ("j_threshold", ("J上限", "{:.0f}")),
-                    ("sell_high_open_1_pct", ("高开卖①%", "{:.1f}")),
-                    ("sell_high_open_2_pct", ("高开卖②%", "{:.1f}")),
-                    ("breakout_pct", ("突破阈值%", "{:.1f}")),
-                    ("max_3day_gain", ("3日涨幅≤%", "{:.1f}")),
-                    ("max_day_gain", ("当日涨幅≤%", "{:.1f}")),
-                ) if k in opt)
-                test = ((report.get("optimized") or {}).get("test") or {})
-                st.caption(
-                    f"{market} 优化器报告（{str(report.get('generated_at') or '-')[:16].replace('T', ' ')}）：{diff} ｜ "
-                    f"样本外 {test.get('ret', 0):+.2f}%（{test.get('trades', 0)} 笔）｜ "
-                    + ("✅ 已通过样本外验收，可应用" if accepted else
-                       "⚠️ 样本外未全部通过验收（" + "；".join(
-                           f"{c['name']}：{c['detail']}" for c in ((report.get('acceptance') or {}).get('checks') or []) if not c.get('ok')
-                       ) + "），已禁用应用，保持系统预设更稳")
-                )
-            st.caption(f"应用后仅对 {market} 的「用户选股 / 实时模拟盘 / 历史回溯 / 实操信号」生效；"
-                       f"实时模拟盘在下一次盘中扫描起按新参数执行；其他市场与其他用户不受影响。"
-                       f"以上参数为离线预计算（固定区间，见报告时间），按钮只负责应用、不会现场重跑优化；"
-                       f"要按最新行情重算需在服务器运行 {'scripts/param_optimizer.py' if market == 'A股' else 'scripts/param_optimizer_global.py --market ' + market}。")
-
-    if apply_clicked and opt and accepted:
-        if not user_id:
-            st.warning("请先登录后再保存到个人账号")
-        else:
-            base = market_strategy_defaults(market)
-            existing = dict(saved or {})
-            # 优化方案 = 系统预设 + 4 组优化参数（与优化器验证口径完全一致，不沿用旧的自定义策略项）
-            new = {**base, **opt}
-            if existing.get("start_cash") is not None:
-                new["start_cash"] = float(existing["start_cash"])
-            new.update({
-                "market": market,
-                "_profile_source": "optimized",
-                "_profile_applied_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                "_profile_report_at": str(report.get("generated_at") or ""),
-            })
-            ok, msg = _save_user_strategy_profile(user_id, market, new)
-            if ok:
-                _sync_session_cfgs(market, new)
-                _bump_cfg_version(market)
-                st.rerun()
-            else:
-                st.error(f"保存失败：{msg}")
-
-    if reset_clicked:
-        if not user_id:
-            st.warning("请先登录后再重置")
-        else:
-            base = market_strategy_defaults(market)
-            existing = dict(saved or {})
-            if existing.get("start_cash") is not None:
-                base["start_cash"] = float(existing["start_cash"])
-            base.update({
-                "market": market,
-                "_profile_source": "baseline",
-                "_profile_applied_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                "_profile_report_at": "",
-            })
-            ok, msg = _save_user_strategy_profile(user_id, market, base)
-            if ok:
-                _sync_session_cfgs(market, base)
-                _bump_cfg_version(market)
-                st.rerun()
-            else:
-                st.error(f"重置失败：{msg}")
+    """兼容旧引用：统一使用自动预设状态条，不再提供手动应用入口。"""
+    return _render_auto_profile_bar(market)
 
 
 # ---- 实时模拟盘 Supabase 读写 ----
@@ -7581,7 +7430,7 @@ def render_live_sim():
     """实时监控 Tab：ECS 常驻引擎盘中每 30 秒共享扫描，按市场规则自动买卖"""
     mk = render_market_selector("livesim", compact=True)
     prof = mp.get_profile(mk)
-    st.markdown(f"### 🟢 实时模拟盘（ECS 自动买卖 · {mk}）")
+    st.markdown(f"### 🟢 实时模拟盘 · {mk}")
     st.caption(f"当前按 **{mk}** 规则执行：{prof['leader_model']} ｜ {prof['trade_hours']} ｜ {prof['cost_desc']}。ECS 每 30 秒共享一次行情与信号，盘中满足条件自动买卖，关掉网页后仍继续运行。")
     render_mainline_summary_panel(compact=True, market=mk)
     render_futu_live_hot_panel(compact=True, market=mk)
@@ -7735,7 +7584,7 @@ def render_backtest_sim():
     """历史回溯 Tab：可输入任意过往起止日期（默认近半年），按市场口径验证参数"""
     mk = render_market_selector("backtest", compact=True)
     prof = mp.get_profile(mk)
-    st.markdown(f"### 📈 历史回溯模拟（{mk}）")
+    st.markdown(f"### 📈 历史回溯模拟 · {mk}")
     st.caption(f"用与「用户选股 / 实时监控」完全相同的 6 条件 + 短线买卖规则回测指定过往区间（默认近半年）；{mk}口径：{prof['cost_desc']}；信号用 T-1 收盘数据，买入按次日开盘")
 
     # 回溯时间区间：预设半年，用户可自由输入任意过往起止日期
@@ -7744,7 +7593,7 @@ def render_backtest_sim():
     date_key = f"back_{mk}_date_range"
     if date_key not in st.session_state:
         st.session_state[date_key] = (default_start, today)
-    st.markdown("#### 🕒 回溯时间区间（预设近半年，可修改）")
+    st.markdown("#### 🕒 回溯时间区间")
     d1, d2, d3 = st.columns([1, 2, 2], vertical_alignment="center")
     with d1:
         st.caption("起止日期可自行输入")
