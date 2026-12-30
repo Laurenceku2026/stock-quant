@@ -8,7 +8,7 @@
 
 设计：
   - 代码内置 baseline v1（严格 6 条 AND + 解禁 30 天），云端不可用时自动回退；
-  - 个人 optimized/custom 方案永不被系统预设覆盖；
+  - 个人 optimized/custom/original 方案永不被系统预设覆盖；
   - legacy 账户只有在参数仍与 baseline v1 一致时才跟随新预设，避免覆盖老用户自定义；
   - 起始资金、回测天数属于用户设置，不随预设更新。
 """
@@ -211,14 +211,14 @@ def is_baselike(params, baseline=None):
 
 
 def resolve_strategy_params(params, market="A股", url=None, key=None, base=None, local_fallback=None):
-    """把当前系统预设合并到“基线用户”的参数；个人 optimized/custom 不动。
+    """把当前系统预设合并到“基线用户”的参数；个人 optimized/custom/original 不动。
 
     返回新 dict，不修改入参。start_cash / sim_days 永远保留用户原值。
     """
     out = dict(params or {})
     preset = load_current_preset(url, key, local_fallback=local_fallback, market=market)
     source = str(out.get("_profile_source") or "")
-    if source in ("optimized", "custom"):
+    if source in ("optimized", "custom", "original"):
         return out
     if source == "baseline" or (source == "" and is_baselike(out, baseline_params(market))):
         merged = dict(base or baseline_params(market))

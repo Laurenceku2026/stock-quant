@@ -7227,7 +7227,7 @@ def _sim_params_defaults(user_id, market="A股"):
                 p["strict_mode"] = True
                 p["unlock_days"] = 30
                 p["_rule_version"] = 3
-            # 基线账户自动跟随当前系统预设；个人 optimized/custom 方案不动
+            # 基线账户自动跟随当前系统预设；个人 optimized/custom/original 方案不动
             p = preset_store.resolve_strategy_params(
                 p, market, SUPABASE_URL, SUPABASE_SECRET_KEY,
                 base=market_strategy_defaults(market),
@@ -7304,40 +7304,61 @@ def _sync_session_cfgs(market, params):
 
 
 def _render_auto_profile_bar(market):
-    """自动预设状态条：后台达标后自动升级，不再提供手动应用按钮。"""
+    """自动预设状态条：可停止跟随并恢复原始设置，也可重新启用自动优化。"""
     user_id = st.session_state.get("user_id")
     preset = preset_store.load_current_preset(SUPABASE_URL, SUPABASE_SECRET_KEY, market=market)
     saved = _user_strategy_profile(user_id, market) if user_id else {}
     source = str(saved.get("_profile_source") or "")
+    following = source not in ("optimized", "custom", "original")
     preset_ver = str(preset.get("version") or "baseline-v1")
     state_key = f"_active_preset_version_{market}"
     prev_ver = st.session_state.get(state_key)
-    if prev_ver and prev_ver != preset_ver and source not in ("optimized", "custom"):
+    if prev_ver and prev_ver != preset_ver and following:
         st.session_state[state_key] = preset_ver
         _bump_cfg_version(market)
         st.rerun()
     st.session_state[state_key] = preset_ver
 
+    confirm_key = f"_confirm_stop_auto_{market}"
+    armed = bool(st.session_state.get(confirm_key)) and following
+    if not following:
+        st.session_state.pop(confirm_key, None)
+
     with st.container(border=True):
         st.markdown(f"**🤖 自动策略预设 · {market}**")
         if source == "optimized":
             st.info(f"当前：**{market} 旧版个人优化参数**（{saved.get('_profile_applied_at') or '-'}），不随自动预设更新。"
-                    f"如需跟随自动预设，请点击“重置为自动预设”。")
+                    f"如需跟随自动预设，请点击“重新启用自动优化”。")
         elif source == "custom":
             st.info(f"当前：**{market} 个人自定义参数**，不随自动预设更新。"
-                    f"如需跟随自动预设，请点击“重置为自动预设”。")
+                    f"如需跟随自动预设，请点击“重新启用自动优化”。")
+        elif source == "original":
+            st.info(f"当前：**已停止自动优化，使用 {market} 原始设置**（{saved.get('_profile_applied_at') or '-'}）。"
+                    f"后台仍会评估，但不会覆盖当前账号；可随时重新启用。")
         else:
             st.success(f"当前：**{market} 自动预设 {preset_ver}**，将随后台达标结果自动更新。")
         st.caption("后台每月评估、每季度评审；只有连续两月通过验收且冷却期满才升级，未通过保持原预设。"
-                   "个人自定义方案不会被覆盖，起始资金与回测天数始终保留。")
-        c1, c2 = st.columns([1.4, 5.6], vertical_alignment="center")
+                   "停止后仅当前账号恢复原始设置，不影响其他用户；起始资金与回测天数始终保留。")
+        c1, c2 = st.columns([1.8, 5.2], vertical_alignment="center")
         with c1:
-            reset_clicked = guard_button("↩️ 重置为自动预设", key=f"prof_auto_reset_{market}",
-                                         disabled=not user_id or source not in ("optimized", "custom"),
-                                         use_container_width=True)
+            if following:
+                stop_label = "⚠️ 确认停止并恢复原始设置" if armed else "⏹ 停止自动优化并恢复原始设置"
+                stop_clicked = guard_button(stop_label, key=f"prof_auto_stop_{market}",
+                                            disabled=not user_id, use_container_width=True)
+                resume_clicked = False
+            else:
+                stop_clicked = False
+                resume_clicked = guard_button("▶️ 重新启用自动优化", key=f"prof_auto_resume_{market}",
+                                              disabled=not user_id, use_container_width=True)
         with c2:
+            if following:
+                st.caption("停止后，用户选股、历史回溯与实时模拟盘都会改用原始基线参数。")
+            else:
+                st.caption("重新启用后，当前账号将跟随该市场后续验收通过的自动预设。")
             st.caption(f"生效时间：{str(preset.get('effective_at') or preset.get('generated_at') or '-')[:19].replace('T', ' ')}"
                        f" ｜ 变更原因：{preset.get('change_reason') or '基线预设'}")
+        if armed:
+            st.warning("此操作会覆盖当前账号的策略参数。再次点击左侧按钮确认停止并恢复原始设置。")
         if preset.get("history"):
             with st.expander("🗂️ 自动预设版本记录", expanded=False):
                 rows = []
@@ -7355,20 +7376,43 @@ def _render_auto_profile_bar(market):
                     })
                 st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-    if reset_clicked and user_id:
-        base = market_strategy_defaults(market)
-        if saved.get("start_cash") is not None:
-            base["start_cash"] = float(saved["start_cash"])
-        base.update({"market": market, "_profile_source": "baseline",
+    if stop_clicked and user_id:
+        if not armed:
+            st.session_state[confirm_key] = True
+            st.rerun()
+            return
+        base = preset_store.baseline_params(market)
+        base["start_cash"] = float(saved.get("start_cash", STRATEGY_DEFAULTS["start_cash"]))
+        base["sim_days"] = int(saved.get("sim_days", STRATEGY_DEFAULTS["sim_days"]))
+        base.update({"market": market, "_profile_source": "original",
+                     "_profile_auto_follow": False,
                      "_profile_applied_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
                      "_profile_report_at": ""})
         ok, msg = _save_user_strategy_profile(user_id, market, base)
         if ok:
+            st.session_state.pop(confirm_key, None)
             _sync_session_cfgs(market, base)
             _bump_cfg_version(market)
             st.rerun()
         else:
-            st.error(f"重置失败：{msg}")
+            st.error(f"恢复原始设置失败：{msg}")
+
+    if resume_clicked and user_id:
+        base = market_strategy_defaults(market)
+        base["start_cash"] = float(saved.get("start_cash", STRATEGY_DEFAULTS["start_cash"]))
+        base["sim_days"] = int(saved.get("sim_days", STRATEGY_DEFAULTS["sim_days"]))
+        base.update({"market": market, "_profile_source": "baseline",
+                     "_profile_auto_follow": True,
+                     "_profile_applied_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                     "_profile_report_at": ""})
+        ok, msg = _save_user_strategy_profile(user_id, market, base)
+        if ok:
+            st.session_state.pop(confirm_key, None)
+            _sync_session_cfgs(market, base)
+            _bump_cfg_version(market)
+            st.rerun()
+        else:
+            st.error(f"重新启用自动优化失败：{msg}")
 
 
 def _render_profile_bar(market):

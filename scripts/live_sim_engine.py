@@ -1457,7 +1457,7 @@ def main():
                 mk = str(p.get("market", "A股"))
                 if mk not in MARKETS or not is_trading_now(mk):
                     continue
-                # 基线账户自动跟随当前系统预设；个人 optimized/custom 方案保持不变
+                # 基线账户自动跟随当前系统预设；个人 optimized/custom/original 方案保持不变
                 p = preset_store.resolve_strategy_params(
                     p, mk, SUPABASE_URL, SUPABASE_KEY, base=preset_store.baseline_params(mk),
                 )
