@@ -10292,15 +10292,39 @@ def _admin_real_mirror_positions(mirror_user_id):
     return []
 
 
+def _admin_real_audit(entry):
+    """审计写入失败不影响控制状态变更（尤其不能阻碍一键急停）。"""
+    try:
+        real_guard.append_audit(entry, SUPABASE_URL, SUPABASE_SECRET_KEY)
+    except Exception:
+        pass
+
+
+def _admin_real_save(ctrl):
+    """写入实盘控制状态；云端异常只返回错误信息，绝不抛出拖垮整个 App。"""
+    try:
+        out = real_guard.save_control(ctrl, SUPABASE_URL, SUPABASE_SECRET_KEY, updated_by=ADMIN_USERNAME)
+        return True, out
+    except Exception as e:
+        return False, str(e)
+
+
 def render_admin_live_execution():
     """仅管理员可打开的实盘执行控制台：凭证零接触、默认模拟盘、二次确认开闸。"""
     if not st.session_state.get("admin_mode"):
         st.error("无权访问：仅管理员可打开此页面")
         return
-    ctrl = real_guard.load_control(SUPABASE_URL, SUPABASE_SECRET_KEY)
+    try:
+        ctrl = real_guard.load_control(SUPABASE_URL, SUPABASE_SECRET_KEY)
+        ctrl_error = ""
+    except Exception as e:
+        ctrl = dict(real_guard.DEFAULT_CONTROL)
+        ctrl_error = str(e)
     st.markdown("## 🔴 实盘执行 · 仅管理员")
     st.caption("仅镜像管理员本人模拟盘持仓；App 不接收、不保存任何券商账号或交易密码，"
                "交易解锁须由本人在 ECS 的富途 OpenD 侧完成。默认模拟盘模式，所有下单经硬性风控闸门。")
+    if ctrl_error:
+        st.warning(f"云端控制状态读取失败，已按安全默认值（模拟盘 / 关闸）显示：{ctrl_error}")
 
     c1, c2, c3, c4 = st.columns(4)
     with c1:
@@ -10330,9 +10354,12 @@ def render_admin_live_execution():
         if st.button("💾 保存白名单与风控设置", key="real_save_cfg", use_container_width=True):
             ctrl.update({"mirror_user_id": mirror_uid.strip(), "account_id": acc_id.strip(),
                          "max_order_value": float(max_order), "daily_loss_limit_pct": float(daily_loss)})
-            real_guard.save_control(ctrl, SUPABASE_URL, SUPABASE_SECRET_KEY, updated_by=ADMIN_USERNAME)
-            st.success("已保存")
-            st.rerun()
+            ok, msg = _admin_real_save(ctrl)
+            if ok:
+                st.success("已保存")
+                st.rerun()
+            else:
+                st.error(f"保存失败：{msg}")
 
     with st.container(border=True):
         st.markdown("**开闸与急停**")
@@ -10353,25 +10380,30 @@ def render_admin_live_execution():
             elif not ctrl.get("mirror_user_id") or not ctrl.get("account_id"):
                 st.error("请先填写镜像用户 ID 与富途账户 ID 白名单")
             else:
-                real_guard.append_audit({"action": "enable", "account_id": ctrl["account_id"],
-                                         "mirror_user_id": ctrl["mirror_user_id"]}, SUPABASE_URL, SUPABASE_SECRET_KEY)
-                real_guard.save_control({**ctrl, "mode": "futu_real", "enabled": True, "kill_switch": False},
-                                        SUPABASE_URL, SUPABASE_SECRET_KEY, updated_by=ADMIN_USERNAME)
-                st.success("已开闸：ECS 执行器在下一轮按白名单执行")
-                st.rerun()
+                _admin_real_audit({"action": "enable", "account_id": ctrl["account_id"],
+                                   "mirror_user_id": ctrl["mirror_user_id"]})
+                ok, msg = _admin_real_save({**ctrl, "mode": "futu_real", "enabled": True, "kill_switch": False})
+                if ok:
+                    st.success("已开闸：ECS 执行器在下一轮按白名单执行")
+                    st.rerun()
+                else:
+                    st.error(f"开闸失败：{msg}")
         if stop_clicked:
-            real_guard.append_audit({"action": "kill_switch", "account_id": ctrl.get("account_id", "")},
-                                    SUPABASE_URL, SUPABASE_SECRET_KEY)
-            real_guard.save_control({**ctrl, "enabled": False, "kill_switch": True},
-                                    SUPABASE_URL, SUPABASE_SECRET_KEY, updated_by=ADMIN_USERNAME)
-            st.warning("已触发一键急停：所有真实下单立即停止")
-            st.rerun()
+            _admin_real_audit({"action": "kill_switch", "account_id": ctrl.get("account_id", "")})
+            ok, msg = _admin_real_save({**ctrl, "enabled": False, "kill_switch": True})
+            if ok:
+                st.warning("已触发一键急停：所有真实下单立即停止")
+                st.rerun()
+            else:
+                st.error(f"急停写入失败：{msg}")
         if paper_clicked:
-            real_guard.append_audit({"action": "back_to_paper"}, SUPABASE_URL, SUPABASE_SECRET_KEY)
-            real_guard.save_control({**ctrl, "mode": "paper", "enabled": False, "kill_switch": False},
-                                    SUPABASE_URL, SUPABASE_SECRET_KEY, updated_by=ADMIN_USERNAME)
-            st.success("已恢复模拟盘模式")
-            st.rerun()
+            _admin_real_audit({"action": "back_to_paper"})
+            ok, msg = _admin_real_save({**ctrl, "mode": "paper", "enabled": False, "kill_switch": False})
+            if ok:
+                st.success("已恢复模拟盘模式")
+                st.rerun()
+            else:
+                st.error(f"恢复失败：{msg}")
 
     st.markdown("**镜像目标持仓（本人模拟盘）**")
     rows = _admin_real_mirror_positions(ctrl.get("mirror_user_id"))
@@ -10381,7 +10413,10 @@ def render_admin_live_execution():
         st.caption("暂无持仓或未配置镜像用户 ID")
 
     st.markdown("**执行审计记录**")
-    audit = real_guard.load_audit(SUPABASE_URL, SUPABASE_SECRET_KEY, limit=40)
+    try:
+        audit = real_guard.load_audit(SUPABASE_URL, SUPABASE_SECRET_KEY, limit=40)
+    except Exception:
+        audit = []
     if audit:
         st.dataframe(pd.DataFrame(audit), use_container_width=True, hide_index=True)
     else:
