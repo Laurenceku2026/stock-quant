@@ -79,10 +79,8 @@ def download_json(object_name, url, key, timeout=15, default=None):
         req = urllib.request.Request(_storage_url(object_name, url), headers=_headers(key))
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return default
-        raise
+    except urllib.error.HTTPError:
+        return default
     except Exception:
         return default
 
