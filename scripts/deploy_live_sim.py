@@ -23,7 +23,8 @@ FILES = ["signal_core.py", "futu_hot.py", "sim_trader.py", "live_sim_engine.py",
          "mainline_core.py", "wechat_dispatcher.py", "live_mainline_schema.sql",
          "daily_signal.py", "market_profile.py", "market_data.py",
          "param_optimizer.py", "param_optimizer_global.py", "preset_store.py",
-         "rolling_optimizer.py", "rolling_optimizer_global.py"]
+         "rolling_optimizer.py", "rolling_optimizer_global.py",
+         "futu_real_guard.py", "futu_live_executor.py"]
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

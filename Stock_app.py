@@ -77,6 +77,7 @@ if _SCRIPTS_DIR not in _sys.path:
 import market_profile as mp
 import market_data as mdata
 import preset_store as preset_store
+import futu_real_guard as real_guard
 
 # ==================== 时区配置 ====================
 from datetime import timezone
@@ -10271,6 +10272,124 @@ def update_live_pool_prices(user_id: str, stock_code: str, shares: int = None,
         return False, f"更新失败: {str(e)}"
 
 
+# ==================== 管理员专属：实盘执行 ====================
+
+def _admin_real_mirror_positions(mirror_user_id):
+    """只读管理员本人模拟盘持仓，作为实盘镜像目标。"""
+    if not mirror_user_id or not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        return []
+    try:
+        headers = {"apikey": SUPABASE_SECRET_KEY, "Authorization": f"Bearer {SUPABASE_SECRET_KEY}"}
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/sim_positions",
+            params={"select": "ts_code,name,shares,buy_price", "user_id": f"eq.{mirror_user_id}"},
+            headers=headers, timeout=15,
+        )
+        if r.status_code == 200:
+            return r.json() or []
+    except Exception:
+        pass
+    return []
+
+
+def render_admin_live_execution():
+    """仅管理员可打开的实盘执行控制台：凭证零接触、默认模拟盘、二次确认开闸。"""
+    if not st.session_state.get("admin_mode"):
+        st.error("无权访问：仅管理员可打开此页面")
+        return
+    ctrl = real_guard.load_control(SUPABASE_URL, SUPABASE_SECRET_KEY)
+    st.markdown("## 🔴 实盘执行 · 仅管理员")
+    st.caption("仅镜像管理员本人模拟盘持仓；App 不接收、不保存任何券商账号或交易密码，"
+               "交易解锁须由本人在 ECS 的富途 OpenD 侧完成。默认模拟盘模式，所有下单经硬性风控闸门。")
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.metric("执行模式", "实盘" if ctrl.get("mode") == "futu_real" else "模拟盘")
+    with c2:
+        st.metric("开闸状态", "已启用" if ctrl.get("enabled") else "已关闭")
+    with c3:
+        st.metric("一键急停", "生效中" if ctrl.get("kill_switch") else "未触发")
+    with c4:
+        st.metric("最后心跳", str(ctrl.get("last_heartbeat") or "-")[:19].replace("T", " "))
+
+    with st.container(border=True):
+        st.markdown("**白名单与风控阈值**")
+        e1, e2, e3, e4 = st.columns(4)
+        with e1:
+            mirror_uid = st.text_input("镜像用户 ID（本人模拟账户）", value=str(ctrl.get("mirror_user_id") or ""),
+                                       key="real_mirror_uid")
+        with e2:
+            acc_id = st.text_input("富途账户 ID 白名单", value=str(ctrl.get("account_id") or ""),
+                                   key="real_acc_id")
+        with e3:
+            max_order = st.number_input("单笔金额上限", min_value=1000.0, max_value=500000.0, step=1000.0,
+                                        value=float(ctrl.get("max_order_value") or 20000.0), key="real_max_order")
+        with e4:
+            daily_loss = st.number_input("单日亏损熔断(%)", min_value=0.5, max_value=20.0, step=0.5,
+                                         value=float(ctrl.get("daily_loss_limit_pct") or 3.0), key="real_daily_loss")
+        if st.button("💾 保存白名单与风控设置", key="real_save_cfg", use_container_width=True):
+            ctrl.update({"mirror_user_id": mirror_uid.strip(), "account_id": acc_id.strip(),
+                         "max_order_value": float(max_order), "daily_loss_limit_pct": float(daily_loss)})
+            real_guard.save_control(ctrl, SUPABASE_URL, SUPABASE_SECRET_KEY, updated_by=ADMIN_USERNAME)
+            st.success("已保存")
+            st.rerun()
+
+    with st.container(border=True):
+        st.markdown("**开闸与急停**")
+        ack = st.checkbox("我确认已自行在 ECS 富途 OpenD 解锁交易，并知悉实盘风险", key="real_ack")
+        confirm_pwd = st.text_input("输入管理员密码二次确认", type="password", key="real_confirm_pwd")
+        b1, b2, b3 = st.columns(3)
+        with b1:
+            enable_clicked = st.button("🔴 启用实盘执行", key="real_enable", disabled=not ack,
+                                       use_container_width=True)
+        with b2:
+            stop_clicked = st.button("⏹ 一键急停", key="real_kill", use_container_width=True)
+        with b3:
+            paper_clicked = st.button("↩️ 恢复模拟盘", key="real_paper", use_container_width=True)
+
+        if enable_clicked:
+            if not hmac.compare_digest(str(confirm_pwd or ""), str(ADMIN_PASSWORD or "")):
+                st.error("管理员密码不正确，未开闸")
+            elif not ctrl.get("mirror_user_id") or not ctrl.get("account_id"):
+                st.error("请先填写镜像用户 ID 与富途账户 ID 白名单")
+            else:
+                real_guard.append_audit({"action": "enable", "account_id": ctrl["account_id"],
+                                         "mirror_user_id": ctrl["mirror_user_id"]}, SUPABASE_URL, SUPABASE_SECRET_KEY)
+                real_guard.save_control({**ctrl, "mode": "futu_real", "enabled": True, "kill_switch": False},
+                                        SUPABASE_URL, SUPABASE_SECRET_KEY, updated_by=ADMIN_USERNAME)
+                st.success("已开闸：ECS 执行器在下一轮按白名单执行")
+                st.rerun()
+        if stop_clicked:
+            real_guard.append_audit({"action": "kill_switch", "account_id": ctrl.get("account_id", "")},
+                                    SUPABASE_URL, SUPABASE_SECRET_KEY)
+            real_guard.save_control({**ctrl, "enabled": False, "kill_switch": True},
+                                    SUPABASE_URL, SUPABASE_SECRET_KEY, updated_by=ADMIN_USERNAME)
+            st.warning("已触发一键急停：所有真实下单立即停止")
+            st.rerun()
+        if paper_clicked:
+            real_guard.append_audit({"action": "back_to_paper"}, SUPABASE_URL, SUPABASE_SECRET_KEY)
+            real_guard.save_control({**ctrl, "mode": "paper", "enabled": False, "kill_switch": False},
+                                    SUPABASE_URL, SUPABASE_SECRET_KEY, updated_by=ADMIN_USERNAME)
+            st.success("已恢复模拟盘模式")
+            st.rerun()
+
+    st.markdown("**镜像目标持仓（本人模拟盘）**")
+    rows = _admin_real_mirror_positions(ctrl.get("mirror_user_id"))
+    if rows:
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    else:
+        st.caption("暂无持仓或未配置镜像用户 ID")
+
+    st.markdown("**执行审计记录**")
+    audit = real_guard.load_audit(SUPABASE_URL, SUPABASE_SECRET_KEY, limit=40)
+    if audit:
+        st.dataframe(pd.DataFrame(audit), use_container_width=True, hide_index=True)
+    else:
+        st.caption("暂无审计记录")
+    if ctrl.get("last_error"):
+        st.error(f"执行器最近错误：{ctrl['last_error']}")
+
+
 # ==================== 管理员面板 ====================
 
 def render_admin_panel():
@@ -10846,7 +10965,11 @@ def main():
         return
     
     if st.session_state.get("admin_mode", False):
-        render_admin_panel()
+        _admin_tab_panel, _admin_tab_real = st.tabs(["⚙️ 管理员面板", "🔴 实盘执行"])
+        with _admin_tab_panel:
+            render_admin_panel()
+        with _admin_tab_real:
+            render_admin_live_execution()
         return
     
     # 免登录浏览：游客直接进入主页面，操作按钮通过 guard_button 弹窗登录
