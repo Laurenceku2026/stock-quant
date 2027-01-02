@@ -16,6 +16,8 @@ import re
 import sys
 
 HOST = "115.29.227.169"
+# 访问通路：默认直连 22；备用通路由 ECS_ALT_HOST / ECS_ALT_PORT 注入（例如 443 加密隧道）
+# 运行环境可用 ECS_HOST / ECS_PORT 覆盖主通路，脚本按顺序自动择优
 USER = "root"
 REMOTE_DIR = "/opt/ashare-live-sim"
 VENV_PY = "/opt/hsi-options-dashboard/.venv/bin/python"
@@ -53,6 +55,8 @@ def read_secrets():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check-only", action="store_true", help="只检查 ECS 环境，不部署")
+    ap.add_argument("--host", default=os.environ.get("ECS_HOST", HOST), help="主通路主机（默认 115.29.227.169）")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("ECS_PORT", "22")), help="主通路端口（默认 22）")
     args = ap.parse_args()
     pw = os.environ.get("ECS_PW")
     if not pw:
@@ -61,9 +65,26 @@ def main():
 
     import paramiko
 
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    client.connect(HOST, 22, USER, pw, timeout=25)
+    paths = [("直连", args.host, args.port)]
+    alt_host = os.environ.get("ECS_ALT_HOST", "").strip()
+    if alt_host and alt_host != args.host:
+        paths.append(("备用通路", alt_host, int(os.environ.get("ECS_ALT_PORT", "443"))))
+
+    client = None
+    for label, host, port in paths:
+        try:
+            c = paramiko.SSHClient()
+            c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            c.connect(host, port, USER, pw, timeout=12)
+            client = c
+            print(f"=== 选用通路：{label} {host}:{port} ===")
+            break
+        except Exception as e:
+            print(f"通路不可用：{label} {host}:{port}（{type(e).__name__}）")
+    if client is None:
+        print("ERROR: 所有访问通路均不可用，请检查阿里云安全组是否已放行当前出口 IP 的 SSH 端口",
+              file=sys.stderr)
+        return 1
     sftp = client.open_sftp()
 
     def run(cmd):
